@@ -13,6 +13,7 @@ export const DEFAULT_SHARED = {
   weekStart: 1,
   autoPlan: true,
   autoPlanHour: 6,
+  autoPick: true, // put top, urgent and high priority to-dos on today when they fit
   calendars: {},
   sortBy: 'plan', // plan | priority | due | quick | big | <saved sort id>
   sorts: [], // your saved Claude sorts: { id, name, prompt }
@@ -183,10 +184,15 @@ export class Store {
   // Undo restores only the items a step touched, so edits synced from other devices survive.
   // `meta` rides along with the undo step (for example the text the person typed), so the UI can
   // put things back where they came from when the step is undone.
-  transact(label, fn, { undoable = true, meta = null } = {}) {
+  // `place: false`: tasks this step adds aren't offered for today (a restore brings back what was
+  // missing; it shouldn't also rearrange the day).
+  transact(label, fn, { undoable = true, meta = null, place = true } = {}) {
     const stamps = stampsOf(this.state);
+    const today = this.today;
+    const was = marksOf(this.state, today);
     const before = undoable ? clone({ tasks: this.state.tasks, log: this.state.log, meta: this.state.meta }) : null;
     const result = fn(this.state);
+    this.followUp(this.state, was, today, place);
     keepStampsMonotonic(this.state, stamps);
     if (undoable) {
       const diff = diffStates(before, this.state);
@@ -200,6 +206,23 @@ export class Store {
     this.emit('change');
     return result;
   }
+  // After every change, in the same undoable step: a one-off that left today's list (moved, date
+  // cleared, "Not today") is remembered as taken off today, so nothing puts it back until tomorrow;
+  // and a task that's new or just became more important can go on today (`autoPlace`, set by the
+  // app, decides). What it placed waits in `placed` for the app to mention.
+  followUp(s, was, today, place = true) {
+    rememberTakenOff(s, was, today);
+    const fresh = new Set();
+    if (place) {
+      for (const t of s.tasks) {
+        if (t.repeat || t.deletedAt || t.purged || t.doneDay) continue;
+        const w = was.get(t.id);
+        if (!w || t.priority < w.priority) fresh.add(t.id);
+      }
+    }
+    const placed = this.autoPlace?.(s, fresh);
+    if (placed?.length) this.placed = [...(this.placed || []), ...placed];
+  }
   canUndo() {
     return this.undoStack.length > 0;
   }
@@ -207,7 +230,11 @@ export class Store {
     const step = this.undoStack.pop();
     if (!step) return null;
     const stamps = stampsOf(this.state);
+    const today = this.today;
+    const was = marksOf(this.state, today);
     applyDiff(this.state, step.diff, 'before');
+    // Undoing something that put a task on today takes it off today, for the rest of the day.
+    rememberTakenOff(this.state, was, today);
     keepStampsMonotonic(this.state, stamps);
     this.redoStack.push(step);
     this.persist();
@@ -219,7 +246,10 @@ export class Store {
     const step = this.redoStack.pop();
     if (!step) return null;
     const stamps = stampsOf(this.state);
+    const today = this.today;
+    const was = marksOf(this.state, today);
     applyDiff(this.state, step.diff, 'after');
+    rememberTakenOff(this.state, was, today);
     keepStampsMonotonic(this.state, stamps);
     this.undoStack.push(step);
     this.persist();
@@ -332,15 +362,24 @@ export class Store {
     if (!t) return;
     this.transact(label || (day ? `Moved “${t.title}” to ${E.fmtRelDay(day, this.today)}` : `Removed the date from “${t.title}”`), (s) => moveTask(s, t, day, this.today));
   }
+  // "Not today" for a one-off: no date (back to Everything else), and off today's list until
+  // tomorrow, even if it's due.
+  takeOffToday(id) {
+    const t = this.task(id);
+    if (!t) return;
+    const today = this.today;
+    this.transact(`Took “${t.title}” off today`, (s) => {
+      moveTask(s, t, null, today);
+      dismissOn(s, today, [t.id]);
+    });
+  }
   setOrder(day, ids, by = 'you') {
     this.transact('Reordered', (s) => {
       s.meta.order[day] = { ids: [...ids], at: Date.now(), by };
     });
   }
   dismissSuggestion(day, id) {
-    this.transact('Hid a suggestion', (s) => {
-      s.meta.dismiss[day] = [...new Set([...(s.meta.dismiss[day] || []), id])];
-    });
+    this.transact('Hid a suggestion', (s) => dismissOn(s, day, [id]));
   }
 
   /* ---------- focus timer ---------- */
@@ -382,6 +421,44 @@ export class Store {
       this.stopTimerInner(s, true);
       markDone(s, t, this.today);
     });
+  }
+}
+
+// Where each task stood before a change: whether it was on today's list (a one-off by its date or
+// deadline), and its date, deadline and priority.
+function marksOf(s, today) {
+  const m = new Map();
+  for (const t of s.tasks) {
+    const on = !t.repeat && !t.doneDay && !t.deletedAt && !t.purged && ((t.date && t.date <= today) || (t.deadline && t.deadline <= today));
+    m.set(t.id, { on: !!on, date: t.date, deadline: t.deadline, priority: t.priority });
+  }
+  return m;
+}
+// A one-off that was on today's list and isn't anymore (moved, date or deadline changed, not
+// finished or deleted) counts as taken off today.
+function rememberTakenOff(s, was, today) {
+  const off = [];
+  for (const t of s.tasks) {
+    const w = was.get(t.id);
+    if (!w?.on || t.repeat || t.deletedAt || t.purged || t.doneDay) continue;
+    if ((t.date !== w.date || t.deadline !== w.deadline) && !(t.date && t.date <= today)) off.push(t.id);
+  }
+  if (off.length) dismissOn(s, today, off);
+}
+// Taken off (or hidden from) a day's list: nothing puts these back on that day.
+export function dismissOn(s, day, ids) {
+  s.meta.dismiss[day] = [...new Set([...(s.meta.dismiss[day] || []), ...ids])];
+}
+// Undo (side 'before') or redo ('after') just what a step took off or put back on a day, keeping
+// anything else that happened to that day since.
+export function revertDismiss(s, changes, side) {
+  for (const ch of changes) {
+    const b = ch.before || [];
+    const a = ch.after || [];
+    const cur = new Set(s.meta.dismiss[ch.k] || []);
+    for (const id of a) if (!b.includes(id)) side === 'before' ? cur.delete(id) : cur.add(id);
+    for (const id of b) if (!a.includes(id)) side === 'before' ? cur.add(id) : cur.delete(id);
+    s.meta.dismiss[ch.k] = [...cur];
   }
 }
 
@@ -533,7 +610,7 @@ export function applyDiff(s, d, side) {
   for (const ch of d.plans) putMap(s.meta.plans, ch, { removed: true, at: now });
   for (const ch of d.sorted || []) putMap((s.meta.sorted ||= {}), ch, { by: {}, at: now });
   for (const ch of d.bdays || []) putMap((s.meta.bdays ||= {}), ch, { ...(ch.before || ch.after || {}), gone: true, at: now });
-  for (const ch of d.dismiss) s.meta.dismiss[ch.k] = clone(ch[side]) || [];
+  revertDismiss(s, d.dismiss, side);
   if (d.timer) s.meta.timer = { ...(clone(d.timer[side]) || { id: null }), updatedAt: now };
   if (d.seeded) s.meta.seeded = d.seeded[side];
 }

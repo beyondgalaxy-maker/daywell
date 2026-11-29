@@ -16,6 +16,7 @@ export const I = {
   x: svg('<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'),
   grip: svg('<circle cx="9" cy="6.5" r="1.2"/><circle cx="15" cy="6.5" r="1.2"/><circle cx="9" cy="12" r="1.2"/><circle cx="15" cy="12" r="1.2"/><circle cx="9" cy="17.5" r="1.2"/><circle cx="15" cy="17.5" r="1.2"/>', 'class="i-fill"'),
   toToday: svg('<path d="M4 18.5h16"/><path d="M7.5 18.5a4.5 4.5 0 0 1 9 0"/><path d="M12 4v6.5M9 7.5l3 3 3-3"/>'),
+  offToday: svg('<path d="M4 18.5h16"/><path d="M7.5 18.5a4.5 4.5 0 0 1 9 0"/><path d="M12 11V4.5M9 7.5l3-3 3 3"/>'),
   play: svg('<path d="M8 5.5v13l10.5-6.5z"/>', 'class="i-fill"'),
   stop: svg('<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>', 'class="i-fill"'),
   trash: svg('<path d="M4.5 7h15"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 13h9l1-13"/>'),

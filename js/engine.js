@@ -371,6 +371,14 @@ const minutesOrNull = (v) => {
   return Number.isFinite(n) && n > 0 ? Math.min(n, 24 * 60) : null;
 };
 
+// Priority 0 (P0, top) to 4 (low). Only a real number or digit counts: null, "" and false would
+// read as 0 and quietly turn a task into a top priority.
+export const PRIORITIES = [0, 1, 2, 3, 4];
+export function priorityOf(v, fallback = 3) {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*[0-4]\s*$/.test(v) ? Number(v) : NaN;
+  return PRIORITIES.includes(n) ? n : fallback;
+}
+
 export function normalizeTask(input, today) {
   let estMin = minutesOrNull(input.estMin);
   let estMax = minutesOrNull(input.estMax);
@@ -383,7 +391,7 @@ export function normalizeTask(input, today) {
     id: input.id || uid('t'),
     title: cleanTitle(input.title) || 'Untitled',
     notes: String(input.notes ?? '').slice(0, 4000),
-    priority: [1, 2, 3, 4].includes(Number(input.priority)) ? Number(input.priority) : 3,
+    priority: priorityOf(input.priority),
     area: cleanArea(input.area),
     estMin,
     estMax,
@@ -403,6 +411,7 @@ export function normalizeTask(input, today) {
     paused: !!input.paused,
     ai: input.ai && (input.ai.note || input.ai.focus) ? { note: String(input.ai.note || '').slice(0, 240), day: input.ai.day || today, focus: !!input.ai.focus } : null,
     auto: input.auto && input.auto.kind === 'birthday' && isKey(input.auto.day) ? { kind: 'birthday', day: input.auto.day, who: String(input.auto.who || '').slice(0, 80) } : null,
+    picked: isKey(input.picked) ? input.picked : null, // the day Daywell put it on today by itself
     src: input.src === 'ai' ? 'ai' : 'manual',
     createdAt: Number(input.createdAt) || now,
     updatedAt: Number(input.updatedAt) || now,
@@ -555,10 +564,12 @@ export function nextDue(t, idx, today, weekStart = 1) {
 // that day has status 'part', and so does a one-off you worked on that day without finishing.
 export function dayItems(state, idx, D, today, settings = {}) {
   const ws = settings.weekStart ?? 1;
+  // Taken off today: a deadline doesn't pull it back in until tomorrow (a date of today still does).
+  const off = D === today ? takenOff(state, today) : null;
   const out = [];
   for (const t of state.tasks) {
     if (t.deletedAt) continue;
-    const it = t.repeat ? recurringOn(t, D, today, idx, ws) : oneTimeOn(t, D, today);
+    const it = t.repeat ? recurringOn(t, D, today, idx, ws) : oneTimeOn(t, D, today, off);
     if (it) {
       if (it.status === 'open' || it.status === 'miss') {
         const p = idx.parts?.get(t.id) ? partOf(t, idx, D, ws) : null;
@@ -574,11 +585,11 @@ export function dayItems(state, idx, D, today, settings = {}) {
   return out;
 }
 
-function oneTimeOn(t, D, today) {
+function oneTimeOn(t, D, today, off = null) {
   const base = { t, id: t.id, day: D };
   if (t.doneDay) return t.doneDay === D ? { ...base, status: 'done' } : null;
   if (D === today) {
-    if ((t.date && t.date <= D) || (t.deadline && t.deadline <= D)) {
+    if ((t.date && t.date <= D) || (t.deadline && t.deadline <= D && !off?.has(t.id))) {
       return { ...base, status: 'open', carried: t.date && t.date < D ? t.date : null };
     }
     return null;
@@ -642,8 +653,19 @@ function recurringOn(t, D, today, idx, ws) {
 /* Scoring: what deserves attention                                    */
 /* ------------------------------------------------------------------ */
 
-const PRIORITY_WEIGHT = { 1: 100, 2: 55, 3: 25, 4: 5 };
-export const PRIORITY_NAMES = { 1: 'Urgent', 2: 'High', 3: 'Normal', 4: 'Low' };
+// A top priority outweighs anything else, even an overdue urgent task (at most about 330).
+const PRIORITY_WEIGHT = { 0: 400, 1: 100, 2: 55, 3: 25, 4: 5 };
+export const PRIORITY_NAMES = { 0: 'Top', 1: 'Urgent', 2: 'High', 3: 'Normal', 4: 'Low' };
+export const isTop = (t) => t?.priority === 0;
+
+// Tasks taken off today (moved off, or "Not today"), plus suggestions you hid today.
+export const takenOff = (state, day) => new Set(state.meta?.dismiss?.[day] || []);
+// On how many of the last `days` days (before today) a task was taken off or hidden.
+export function takenOffLately(state, id, today, days = 7) {
+  let n = 0;
+  for (let k = 1; k <= days; k++) if (state.meta?.dismiss?.[addDays(today, -k)]?.includes(id)) n++;
+  return n;
+}
 
 // Two titles that are the same task, give or take case, punctuation and a leading "do"/"to".
 export const sameTitleKey = (title) =>
@@ -664,6 +686,7 @@ export function againCount(t, today) {
 export function scoreTask(t, { today, idx, weekStart = 1 }) {
   let s = PRIORITY_WEIGHT[t.priority] ?? 25;
   const why = [];
+  if (t.priority === 0) why.push('Top priority');
   if (t.priority === 1) why.push('Urgent');
   if (t.deadline) {
     const d = diffDays(today, t.deadline);
@@ -780,16 +803,72 @@ export function suggestions(state, idx, today, inToday, settings = {}, limit = 3
   return out.slice(0, limit);
 }
 
-// Order open items for a day: saved order first (manual or AI), then by score.
+// Order open items for a day: top priorities (P0) first, then saved order (manual or AI), then by
+// score, with anything new and urgent ahead of the saved order.
 export function orderOpen(items, D, state, ctx) {
   const saved = state.meta?.order?.[D]?.ids || [];
   const pos = new Map(saved.map((id, i) => [id, i]));
   const rows = items.map((it) => ({ it, sc: scoreTask(it.t, ctx).score, p: pos.has(it.id) ? pos.get(it.id) : null }));
   const placed = rows.filter((r) => r.p != null).sort((a, b) => a.p - b.p);
   const rest = rows.filter((r) => r.p == null).sort((a, b) => b.sc - a.sc);
-  const urgent = rest.filter((r) => r.it.t.priority === 1 || (r.it.t.deadline && r.it.t.deadline <= D));
+  const urgent = rest.filter((r) => r.it.t.priority <= 1 || (r.it.t.deadline && r.it.t.deadline <= D));
   const normal = rest.filter((r) => !urgent.includes(r));
-  return [...urgent, ...placed, ...normal].map((r) => r.it);
+  return topFirst([...urgent, ...placed, ...normal].map((r) => r.it));
+}
+// Top priorities (P0) ahead of everything else, each group keeping its order.
+export const topFirst = (items) => [...items.filter((i) => isTop(i.t)), ...items.filter((i) => !isTop(i.t))];
+
+// To-dos Daywell puts on today by itself: every top priority (P0), then urgent and high ones (P1,
+// P2) while today has room for them: the free time left after events and what's already on today,
+// at most 3 of them, and no more than 5 to-dos on the day. One with a date waits for its day,
+// one you took off today stays off, and one you keep taking off isn't added by itself anymore.
+// `only`: just these tasks (besides P0s), e.g. one you just added or made more important.
+// `free`: minutes free for the rest of today (null when unknown: then only the counts limit it).
+export const AUTO_PICK = { picks: 3, todos: 5, fill: 0.85, unknown: 30 };
+export function autoPicks(state, idx, today, settings = {}, { free = null, only = null, top = true } = {}) {
+  const ctx = { today, idx, weekStart: settings.weekStart ?? 1 };
+  const items = dayItems(state, idx, today, today, settings);
+  const onToday = new Set(items.map((i) => i.id));
+  const off = takenOff(state, today);
+  const open = items.filter((i) => i.status === 'open' && !i.dueOnly);
+  let todos = open.filter((i) => !isDaily(i.t) && !i.t.optional).length;
+  const load = workload(open);
+  let room = free == null ? Infinity : free * AUTO_PICK.fill - load.mins - load.unknown * AUTO_PICK.unknown;
+  const cands = [];
+  for (const t of state.tasks) {
+    if (t.deletedAt || t.purged || t.repeat || t.doneDay || t.date || onToday.has(t.id)) continue;
+    if (!(t.priority >= 0 && t.priority <= 2)) continue;
+    const asked = !!only?.has(t.id);
+    if (isTop(t)) {
+      // Made top priority just now: that's the latest word, even if it was taken off today before.
+      if ((!top && !asked) || (off.has(t.id) && !asked)) continue;
+    } else {
+      if ((only && !asked) || off.has(t.id) || t.optional) continue;
+      const due = t.deadline ? diffDays(today, t.deadline) : null;
+      if (takenOffLately(state, t.id, today) >= 2 && !(due != null && due <= 1)) continue;
+    }
+    cands.push({ t, sc: scoreTask(t, ctx) });
+  }
+  cands.sort((a, b) => Number(!isTop(a.t)) - Number(!isTop(b.t)) || b.sc.score - a.sc.score);
+  const out = [];
+  let picks = 0;
+  for (const { t } of cands) {
+    const need = Math.max(5, (estMid(t) ?? AUTO_PICK.unknown) - (t.spent || 0));
+    if (!isTop(t) && (picks >= AUTO_PICK.picks || todos >= AUTO_PICK.todos || need > room)) continue;
+    out.push({ t, ...pickReason(t, today) });
+    room -= need;
+    todos++;
+    if (!isTop(t)) picks++;
+  }
+  return out;
+}
+// Why it went on today: kind (top, due, urgent, high) and when it's due, for the message, and a
+// few words for the task's line (its priority and due date already show on the row).
+function pickReason(t, today) {
+  if (isTop(t)) return { kind: 'top', when: null, why: 'Top priority' };
+  const d = t.deadline ? diffDays(today, t.deadline) : null;
+  const kind = d != null && d <= 7 ? 'due' : t.priority === 1 ? 'urgent' : 'high';
+  return { kind, when: kind === 'due' ? (d === 1 ? 'tomorrow' : fmtRelDay(t.deadline, today)) : null, why: 'Added: it fits today' };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1375,9 +1454,9 @@ export function parseQuick(input, today, { weekStart = 1 } = {}) {
   const found = {};
   const tryPhrase = (p) => {
     let l = p.toLowerCase();
-    if (!/^(?:p|!)[1-4]$/.test(l)) l = l.replace(/[.,;!?]+$/, '');
+    if (!/^(?:p|!)[0-4]$/.test(l)) l = l.replace(/[.,;!?]+$/, '');
     let v;
-    if (!found.priority && (v = l.match(/^(?:p|!)([1-4])$/))) return ['priority', Number(v[1])];
+    if (found.priority == null && (v = l.match(/^(?:p|!)([0-4])$/))) return ['priority', Number(v[1])];
     if (!found.area && /^#[\p{L}\p{N}][\p{L}\p{N}_-]*$/u.test(p)) return ['area', cleanArea(p)];
     if (!found.optional && /^\(?(optional|opt)\)?$/.test(l)) return ['optional', true];
     if (!found.est && (v = parseDuration(l))) return ['est', v];
@@ -1421,8 +1500,8 @@ export function parseQuick(input, today, { weekStart = 1 } = {}) {
       titleWords.splice(i, 1);
     }
   }
-  if (!found.priority) {
-    const i = titleWords.findIndex((w) => /^(?:p|!)[1-4]$/i.test(w));
+  if (found.priority == null) {
+    const i = titleWords.findIndex((w) => /^(?:p|!)[0-4]$/i.test(w));
     if (i > -1 && titleWords.length > 1) {
       found.priority = Number(titleWords[i].slice(1));
       titleWords.splice(i, 1);
@@ -1435,7 +1514,7 @@ export function parseQuick(input, today, { weekStart = 1 } = {}) {
   if (found.deadline) res.deadline = found.deadline;
   if (found.time) res.time = found.time;
   if (found.est) [res.estMin, res.estMax] = found.est;
-  if (found.priority) res.priority = found.priority;
+  if (found.priority != null) res.priority = found.priority;
   if (found.repeat) res.repeat = found.repeat;
   if (found.area) res.area = found.area;
   if (found.optional) res.optional = true;

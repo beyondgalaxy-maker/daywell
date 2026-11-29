@@ -534,3 +534,163 @@ test('birthdays come out of a contacts export, and nothing else does', () => {
   assert.ok(!JSON.stringify(got).includes('555'), 'no phone numbers or emails kept');
   assert.deepEqual(E.birthdaysFromVcf('not a vcard'), []);
 });
+
+import { Store } from '../js/store.js';
+
+test('priority 0 is the top priority, and nothing turns into it by accident', () => {
+  assert.equal(E.priorityOf(0), 0);
+  assert.equal(E.priorityOf('0'), 0);
+  for (const v of [null, undefined, '', false, 5, -1, 'p1', [], '1.5']) assert.equal(E.priorityOf(v), 3, String(v));
+  assert.equal(mk({ title: 'x', priority: 0 }).priority, 0);
+  assert.equal(mk({ title: 'x', priority: null }).priority, 3);
+  assert.equal(mk({ title: 'x' }).priority, 3);
+  assert.equal(E.PRIORITY_NAMES[0], 'Top');
+  const q = E.parseQuick('Renew passport p0', TODAY);
+  assert.equal(q.title, 'Renew passport');
+  assert.equal(q.priority, 0);
+  assert.ok(q.chips.some((c) => c.label === 'P0'));
+  assert.equal(E.parseQuick('!0 Renew passport tomorrow', TODAY).priority, 0);
+  assert.equal(E.parseQuick('Renew passport', TODAY).priority, null);
+  // What Claude sends, and answers you tap
+  assert.deepEqual(AI.changeFromAI('priority', '0'), { priority: 0 });
+  assert.deepEqual(AI.changeFromAI('priority', 'P1'), { priority: 1 });
+  assert.deepEqual(AI.changeFromAI('priority', ''), {});
+  assert.deepEqual(AI.changeFromAI('priority', '7'), {});
+  assert.equal(AI.taskFieldsFromAI({ title: 'x', priority: 0 }).priority, 0);
+  assert.equal(AI.taskFieldsFromAI({ title: 'x' }).priority, 3);
+  assert.deepEqual(AI.answerToChanges('priority', 'Top', TODAY), { priority: 0 });
+  assert.deepEqual(AI.answerToChanges('priority', 'P0', TODAY), { priority: 0 });
+  assert.deepEqual(AI.answerToChanges('priority', 'Urgent', TODAY), { priority: 1 });
+});
+
+test('a top priority scores highest and leads the day, ahead of any saved order', () => {
+  const top = mk({ id: 'top', title: 'Visa', priority: 0, date: TODAY });
+  const urgent = mk({ id: 'u', title: 'Rent', priority: 1, date: TODAY, deadline: TODAY });
+  const a = mk({ id: 'a', title: 'A', date: TODAY });
+  const s = { ...state([a, urgent, top]), meta: { order: { [TODAY]: { ids: ['a', 'u', 'top'] } } } };
+  const idx = E.buildIndex([]);
+  const ctx = { today: TODAY, idx, weekStart: 1 };
+  assert.ok(E.scoreTask(top, ctx).score > E.scoreTask(mk({ title: 'x', priority: 1, deadline: TODAY }), ctx).score);
+  assert.equal(E.scoreTask(top, ctx).reason, 'Top priority');
+  const order = E.orderOpen(E.dayItems(s, idx, TODAY, TODAY).filter((i) => i.status === 'open'), TODAY, s, ctx).map((i) => i.id);
+  assert.deepEqual(order, ['top', 'a', 'u']);
+});
+
+test('important to-dos go on today when they fit; top priorities always do', () => {
+  const day = '2026-11-24';
+  const t = (id, f) => E.normalizeTask({ id, title: id, createdAt: Date.parse('2026-11-20T12:00:00'), ...f }, day);
+  const base = () => [
+    t('today', { date: day, estMin: 60, estMax: 60 }),
+    t('top', { priority: 0, estMin: 30, estMax: 30 }),
+    t('urgent', { priority: 1, estMin: 60, estMax: 60 }),
+    t('high', { priority: 2, estMin: 90, estMax: 90, deadline: '2026-11-27' }),
+    t('tooBig', { priority: 2, estMin: 240, estMax: 240 }),
+    t('normal', { priority: 3, estMin: 10, estMax: 10 }),
+    t('dated', { priority: 1, date: '2026-11-27' }),
+    t('optional', { priority: 1, optional: true }),
+    t('weekly', { priority: 1, repeat: { kind: 'weekflex' } }),
+    t('done', { priority: 1, doneDay: '2026-11-23' }),
+  ];
+  const mkState = (tasks, dismiss = {}) => ({ tasks, log: [], meta: { dismiss }, shared: {} });
+  const idx = E.buildIndex([]);
+  const ids = (picks) => picks.map((p) => p.t.id).sort();
+  // 300 free minutes: 85% is 255, less the hour already on today leaves 195.
+  let picks = E.autoPicks(mkState(base()), idx, day, {}, { free: 300 });
+  assert.deepEqual(ids(picks), ['high', 'top', 'urgent']);
+  assert.equal(picks[0].t.id, 'top', 'top priorities first');
+  const why = Object.fromEntries(picks.map((p) => [p.t.id, [p.kind, p.when, p.why]]));
+  assert.deepEqual(why.high, ['due', 'Fri', 'Added: it fits today']);
+  assert.deepEqual(why.urgent, ['urgent', null, 'Added: it fits today']);
+  assert.deepEqual(why.top, ['top', null, 'Top priority']);
+  // A full day: only the top priority goes on.
+  assert.deepEqual(ids(E.autoPicks(mkState(base()), idx, day, {}, { free: 60 })), ['top']);
+  // A top priority goes on even when it doesn't fit, and then takes up the room.
+  const huge = base().map((x) => (x.id === 'top' ? { ...x, estMin: 600, estMax: 600 } : x));
+  assert.deepEqual(ids(E.autoPicks(mkState(huge), idx, day, {}, { free: 300 })), ['top']);
+  // Taken off today: stays off. A top priority too, unless it was made top priority just now.
+  assert.deepEqual(ids(E.autoPicks(mkState(base(), { [day]: ['urgent', 'top'] }), idx, day, {}, { free: 300 })), ['high']);
+  assert.deepEqual(ids(E.autoPicks(mkState(base(), { [day]: ['top'] }), idx, day, {}, { free: 300, only: new Set(['top']) })), ['top']);
+  // Taken off on two of the last seven days: not added by itself anymore, unless it's due within a day.
+  const lately = { '2026-11-20': ['urgent'], '2026-11-22': ['urgent'] };
+  assert.ok(!ids(E.autoPicks(mkState(base(), lately), idx, day, {}, { free: 300 })).includes('urgent'));
+  const dueSoon = base().map((x) => (x.id === 'urgent' ? { ...x, deadline: '2026-11-25' } : x));
+  assert.ok(ids(E.autoPicks(mkState(dueSoon, lately), idx, day, {}, { free: 300 })).includes('urgent'));
+  // `only`: just the task you added or raised (plus top priorities, unless `top` is off).
+  assert.deepEqual(ids(E.autoPicks(mkState(base()), idx, day, {}, { free: 300, only: new Set(['urgent']) })), ['top', 'urgent']);
+  assert.deepEqual(ids(E.autoPicks(mkState(base()), idx, day, {}, { free: 300, only: new Set(['urgent']), top: false })), ['urgent']);
+  // At most 3 a day, and no more than 5 to-dos on the day. Unknown free time: only the counts limit it.
+  const many = [t('a', { date: day }), ...['p', 'q', 'r', 's', 'u'].map((id) => t(id, { priority: 2, estMin: 10, estMax: 10 }))];
+  assert.equal(E.autoPicks(mkState(many), idx, day, {}, { free: null }).length, 3);
+  const busy = [...['a', 'b', 'c'].map((id) => t(id, { date: day })), ...['p', 'q', 'r'].map((id) => t(id, { priority: 1, estMin: 10, estMax: 10 }))];
+  assert.equal(E.autoPicks(mkState(busy), idx, day, {}, { free: null }).length, 2);
+});
+
+test('something taken off today stays off today, even when it is due', () => {
+  const day = '2026-11-24';
+  const over = E.normalizeTask({ id: 'over', title: 'Overdue', deadline: '2026-11-23' }, day);
+  const dated = E.normalizeTask({ id: 'dated', title: 'Dated', date: day, deadline: '2026-11-23' }, day);
+  const s = { tasks: [over, dated], log: [], meta: { dismiss: { [day]: ['over', 'dated'] } }, shared: {} };
+  assert.deepEqual(E.dayItems(s, E.buildIndex([]), day, day).map((i) => i.id), ['dated'], 'a date of today still counts');
+  const next = E.addDays(day, 1);
+  assert.deepEqual(E.dayItems(s, E.buildIndex([]), next, next).map((i) => i.id).sort(), ['dated', 'over'], 'back the next day');
+});
+
+test('the store remembers what you take off today, and offers new or raised tasks for today', () => {
+  const st = new Store();
+  const day = st.today;
+  let offered = null;
+  st.autoPlace = (s, fresh) => {
+    offered = [...fresh];
+    return [];
+  };
+  st.addTasks([{ title: 'Visa app', priority: 1 }]);
+  const id = st.state.tasks.find((t) => t.title === 'Visa app').id;
+  assert.deepEqual(offered, [id], 'a new task is offered');
+  st.moveTo(id, day);
+  assert.deepEqual(st.state.meta.dismiss[day] || [], []);
+  st.moveTo(id, null);
+  assert.deepEqual(st.state.meta.dismiss[day], [id], 'taken off today');
+  st.undo();
+  assert.equal(st.task(id).date, day, 'undo puts it back');
+  assert.deepEqual(st.state.meta.dismiss[day] || [], [], 'and forgets the take-off');
+  st.updateTask(id, { priority: 0 });
+  assert.deepEqual(offered, [id], 'raised: offered again');
+  st.updateTask(id, { priority: 3 });
+  assert.deepEqual(offered, [], 'lowered: not offered');
+  st.complete(id);
+  assert.deepEqual(st.state.meta.dismiss[day] || [], [], 'finishing it is not taking it off');
+  // What the app places is kept for the app to mention, in the same undoable step.
+  st.autoPlace = (s, fresh) => [...fresh].map((x) => ({ id: x }));
+  st.addTasks([{ title: 'Rent', priority: 1 }]);
+  assert.equal(st.placed.length, 1);
+});
+
+test('undoing something that put a task on today takes it off today, so it is not put back', () => {
+  const st = new Store();
+  const day = st.today;
+  st.autoPlace = (s, fresh) => {
+    const out = [];
+    // Like the app: a top priority goes on today unless it was taken off today, and one made
+    // top priority just now goes on regardless.
+    for (const t of s.tasks) if (t.priority === 0 && !t.date && (fresh.has(t.id) || !(s.meta.dismiss[day] || []).includes(t.id))) {
+      t.date = day;
+      out.push({ id: t.id });
+    }
+    return out;
+  };
+  st.addTasks([{ title: 'Passport', priority: 3 }]);
+  const id = st.state.tasks.find((t) => t.title === 'Passport').id;
+  st.updateTask(id, { priority: 0 });
+  assert.equal(st.task(id).date, day, 'a P0 goes on today');
+  st.undo();
+  assert.equal(st.task(id).priority, 3);
+  assert.equal(st.task(id).date, null);
+  st.updateTask(id, { priority: 0 });
+  assert.equal(st.task(id).date, day, 'raised again just now: back on today');
+  st.moveTo(id, null);
+  st.updateTask(id, { notes: 'x' });
+  assert.equal(st.task(id).date, null, 'taken off: the next change does not put it back');
+  st.undo();
+  st.undo();
+  assert.equal(st.task(id).date, day, 'undoing the take-off puts it back');
+});

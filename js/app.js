@@ -1,17 +1,17 @@
 // Daywell app: rendering and interactions.
 import * as E from './engine.js';
 import * as AI from './ai.js';
-import { Store, applyChanges, markDone, markPart, moveTask, repairState } from './store.js';
+import { Store, applyChanges, markDone, markPart, moveTask, repairState, revertDismiss } from './store.js';
 import { Google, HOME_SCRIPT, newSecret, scriptText, validScriptUrl } from './google.js';
 import { I } from './icons.js';
 import * as Backup from './backup.js';
 
 // Bump with sw.js (CACHE) and version.json on every release; a test keeps the three in step.
-const APP_VERSION = 15;
+const APP_VERSION = 16;
 
 const store = new Store();
 const google = new Google(store);
-window.__daywell = { store, google, E, APP_VERSION, checkForUpdate };
+window.__daywell = { store, google, E, APP_VERSION, checkForUpdate, maybeAutoPick, notToday };
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -105,6 +105,7 @@ function revertStep(step) {
     for (const ch of step.diff.order) s.meta.order[ch.k] = ch.before ? { ...ch.before, at: Date.now() } : { ids: [], at: Date.now(), cleared: true };
     for (const ch of step.diff.plans) s.meta.plans[ch.k] = ch.before ? { ...ch.before, at: Date.now() } : { removed: true, at: Date.now() };
     for (const ch of step.diff.sorted || []) (s.meta.sorted ||= {})[ch.k] = ch.before ? { ...ch.before, at: Date.now() } : { by: {}, at: Date.now() };
+    revertDismiss(s, step.diff.dismiss || [], 'before');
   }, { meta: { reverts: step } });
   stepUndone(step);
   return store.undoStack.length > before ? lastStep() : null;
@@ -616,12 +617,20 @@ function taskRow(it, ctx, place = 'day', opts = {}) {
   const done = st === 'done';
   const timing = ctx.timer?.id === t.id;
   const part = partOfItem(it, ctx);
-  const cls = ['task', `p${t.priority}`, done && 'done', part && 'part', st === 'skip' && 'skipped', st === 'miss' && 'missed', t.optional && 'optional', timing && 'timing', opts.next && 'up-next', t.auto?.kind === 'birthday' && !done && 'bday'].filter(Boolean).join(' ');
+  const cls = ['task', `p${t.priority}`, opts.hero && 'hero', done && 'done', part && 'part', st === 'skip' && 'skipped', st === 'miss' && 'missed', t.optional && 'optional', timing && 'timing', opts.next && 'up-next', t.auto?.kind === 'birthday' && !done && 'bday'].filter(Boolean).join(' ');
   const tag = opts.next ? `<span class="next-tag${opts.bonus ? ' bonus' : ''}">${opts.bonus ? 'Bonus' : 'Up next'}</span>` : '';
-  const sub = tag + subline(it, ctx, place);
+  const top = opts.hero ? `<span class="top-tag">${I.flag}Top priority</span>` : '';
+  const sub = top + tag + subline(it, ctx, place);
   const start = opts.next && !timing ? `<button type="button" class="start-btn" data-act="start" aria-label="Start a timer for “${esc(t.title)}”">${I.play}<span>Start</span></button>` : '';
   const label = done || st === 'skip' ? `Mark “${t.title}” not done` : `Mark “${t.title}” done${part ? ' (it’s partly done)' : ''}`;
-  const quick = (place === 'all' || place === 'later') && !done ? `<button type="button" class="quick" data-act="to-today" title="Do today" aria-label="Do “${esc(t.title)}” today">${I.sun}</button>` : '';
+  // One click to put it on today from the backlog, or to take a to-do off today.
+  const offable = (place === 'day' || place === 'daily') && it.day === ctx.today && st === 'open' && !it.dueOnly && !E.isDaily(t);
+  const quick =
+    (place === 'all' || place === 'later') && !done
+      ? `<button type="button" class="quick" data-act="to-today" title="Do today" aria-label="Do “${esc(t.title)}” today">${I.sun}</button>`
+      : offable
+        ? `<button type="button" class="quick" data-act="not-today" title="Not today" aria-label="Take “${esc(t.title)}” off today">${I.offToday}</button>`
+        : '';
   return `<li class="${cls}" data-id="${t.id}" data-day="${it.day || ''}" data-status="${st}">
 <span class="grip" aria-hidden="true">${I.grip}</span>
 <button type="button" class="check" data-act="check" aria-label="${esc(label)}" aria-pressed="${done}">${I.tick}</button>
@@ -639,7 +648,10 @@ function renderDay(ctx) {
   const isToday = D === today;
   const isPast = D < today;
   const items = E.dayItems(ctx.s, ctx.idx, D, today, ctx.settings);
-  const open = sortDay(E.orderOpen(items.filter((i) => i.status === 'open'), D, ctx.s, ctx.sc), D, ctx);
+  // Top priorities (P0) lead the day as big cards above the list, whatever the sort.
+  const open = E.topFirst(sortDay(E.orderOpen(items.filter((i) => i.status === 'open'), D, ctx.s, ctx.sc), D, ctx));
+  const tops = isPast ? [] : open.filter((i) => E.isTop(i.t));
+  const rest = open.filter((i) => !tops.includes(i));
   const finished = items
     .filter((i) => i.status === 'done' || i.status === 'skip' || i.status === 'part')
     .sort((a, b) => String(b.entry?.at || b.t.doneAt || '').localeCompare(String(a.entry?.at || a.t.doneAt || '')));
@@ -678,10 +690,11 @@ ${isToday ? `<button type="button" class="plan-btn${planned ? ' ghost' : ''}" da
   const row = (i) => taskRow(i, ctx, 'day', { next: i === nextItem, bonus });
   const dailyRow = (i) => taskRow(i, ctx, 'daily', { next: i === nextItem, bonus });
   const empty = (msg) => `<li class="empty-drop">${msg}</li>`;
-  const daily = open.filter((i) => E.isDaily(i.t));
-  const todos = open.filter((i) => !E.isDaily(i.t));
+  if (tops.length) html += `<ul class="tasks day-list top-list" data-list="day" data-day="${D}" aria-label="Top priority">${tops.map((i) => taskRow(i, ctx, E.isDaily(i.t) ? 'daily' : 'day', { next: i === nextItem, bonus, hero: true })).join('')}</ul>`;
+  const daily = rest.filter((i) => E.isDaily(i.t));
+  const todos = rest.filter((i) => !E.isDaily(i.t));
   const split = store.device.todayView === 'split';
-  if (!isPast && open.length > 1) {
+  if (!isPast && rest.length > 1) {
     const sortKey = store.settings.sortBy || 'plan';
     const busy = ui.sorting ? `<span class="sorting">${I.spark}<span class="shimmer">Claude is sorting…</span></span>` : '';
     const look = prog.split && todos.length ? `<div class="seg sm" role="group" aria-label="Show the list">${['together', 'split'].map((v) => `<button type="button" data-act="today-view" data-v="${v}" aria-pressed="${(v === 'split') === split}">${v === 'split' ? 'Dailies first' : 'All in order'}</button>`).join('')}</div>` : '';
@@ -707,7 +720,7 @@ ${isToday ? `<button type="button" class="plan-btn${planned ? ' ghost' : ''}" da
     }
   } else {
     // Together: everything in the suggested order. Dailies keep their repeat mark so you can tell them apart.
-    html += `<ul class="tasks day-list" data-list="day" data-day="${D}">${open.map(row).join('')}${!open.length && !showWelcome ? empty(isPast ? 'Nothing else was planned for this day.' : isToday ? (prog.doneN ? 'Everything on today’s list is done. Pick something from Worth doing today if you feel like more.' : 'Nothing planned yet. Add a task below, or drag one in from Everything else.') : 'Nothing planned yet. Drag tasks here to plan them for this day.') : ''}</ul>`;
+    html += `<ul class="tasks day-list" data-list="day" data-day="${D}">${rest.map(row).join('')}${!open.length && !showWelcome ? empty(isPast ? 'Nothing else was planned for this day.' : isToday ? (prog.doneN ? 'Everything on today’s list is done. Pick something from Worth doing today if you feel like more.' : 'Nothing planned yet. Add a task below, or drag one in from Everything else.') : 'Nothing planned yet. Drag tasks here to plan them for this day.') : ''}</ul>`;
   }
   if (isToday && todos.length < 3) html += suggestionsHtml(ctx, items);
   if (missed.length) html += `<h3 class="list-head">Not done <span class="n">${missed.length}</span></h3><ul class="tasks soft" data-list="none">${missed.map((i) => taskRow(i, ctx, 'past')).join('')}</ul>`;
@@ -724,20 +737,20 @@ ${isToday ? `<button type="button" class="plan-btn${planned ? ' ghost' : ''}" da
   ui.lastProgress = { day: D, doneN: prog.doneN, total: prog.total, pct: prog.pct, key };
 }
 
-// The ring counts the daily routines: that's the realistic list for a day. Other to-dos are extra
-// (they show up as wins when done). With no daily routines at all, everything counts.
-// Optional tasks are a bonus: they count when done but never hold the ring back.
+// The ring counts the daily routines: that's the realistic list for a day, plus any top priority
+// (P0) on it. Other to-dos are extra (they show up as wins when done). With no daily routines at
+// all, everything counts. Optional tasks are a bonus: they count when done but never hold the ring back.
 function progressOf(items) {
   const daily = items.filter((i) => E.isDaily(i.t));
   const split = daily.some((i) => !i.t.optional);
-  const base = split ? daily : items;
+  const base = split ? items.filter((i) => E.isDaily(i.t) || E.isTop(i.t)) : items;
   const doneN = base.filter((i) => i.status === 'done').length;
   const required = base.filter((i) => i.status === 'open' && !i.t.optional && !i.dueOnly).length;
   // Partly done today: still to go, but it fills half its share of the ring.
   const partN = base.filter((i) => i.status === 'open' && !i.t.optional && !i.dueOnly && i.part && i.part.day === i.day).length;
-  const extras = split ? items.filter((i) => !E.isDaily(i.t) && i.status === 'done').length : 0;
+  const extras = split ? items.filter((i) => !E.isDaily(i.t) && !E.isTop(i.t) && i.status === 'done').length : 0;
   const total = doneN + required;
-  return { doneN, partN, total, left: required, extras, split, pct: total ? (doneN + partN / 2) / total : 0 };
+  return { doneN, partN, total, left: required, extras, split, tops: split && base.some((i) => E.isTop(i.t)), pct: total ? (doneN + partN / 2) / total : 0 };
 }
 
 const pick = (list, seed) => {
@@ -790,7 +803,7 @@ function cheerHtml(ctx, D, prog, isToday) {
     }
   }
   const from = ui.lastProgress && ui.lastProgress.day === D && ui.lastProgress.total === total ? (ui.lastProgress.pct ?? ui.lastProgress.doneN / Math.max(1, total)) * 100 : pct * 100;
-  const what = prog.split ? 'dailies' : 'things';
+  const what = prog.split && !prog.tops ? 'dailies' : 'things';
   const ring = `<div class="ring${complete ? ' complete' : ''}" role="img" aria-label="${complete ? `All ${what} done` : `${left} ${what} to go`}" style="--from:${from.toFixed(1)};--to:${(pct * 100).toFixed(1)}">
 <svg viewBox="0 0 48 48" aria-hidden="true"><circle class="r-track" cx="24" cy="24" r="20"/><circle class="r-fill" cx="24" cy="24" r="20" pathLength="100"/></svg>
 <span class="r-label${complete ? '' : ' togo'}">${complete ? I.tick : `${left}<small>to go</small>`}</span></div>`;
@@ -950,9 +963,10 @@ function renderAll(ctx) {
   if (rank) {
     const ranked = anytime.filter((t) => rank.has(t.id)).sort((a, b) => rank.get(a.id) - rank.get(b.id));
     const rest = anytime.filter((t) => !rank.has(t.id)).sort(byScore);
-    const urgent = rest.filter((t) => t.priority === 1 || (t.deadline && E.diffDays(today, t.deadline) <= 1));
+    const urgent = rest.filter((t) => t.priority <= 1 || (t.deadline && E.diffDays(today, t.deadline) <= 1));
     anytime = [...urgent, ...ranked, ...rest.filter((t) => !urgent.includes(t))];
   } else anytime.sort(byScore);
+  anytime = [...anytime.filter(E.isTop), ...anytime.filter((t) => !E.isTop(t))];
   const reps = shown.filter((t) => t.repeat).sort((a, b) => a.title.localeCompare(b.title));
   const ws = E.startOfWeek(today, ctx.ws);
   const flex = reps.filter((t) => t.repeat.kind === 'weekflex' && !t.paused && !inToday.has(t.id) && !E.entriesBetween(ctx.idx, t.id, ws, E.addDays(ws, 6)).length);
@@ -1405,7 +1419,7 @@ ${(() => {
   })()}
 <button type="button" class="chip-btn" data-dr="timer">${timing ? `${I.stop}Stop timer` : `${I.play}Start timer`}</button>
 ${rep && !doneToday ? '<button type="button" class="chip-btn" data-dr="skip">Skip today</button>' : ''}</div>
-<div class="field"><span class="label">Priority</span><div class="seg" role="group" aria-label="Priority">${[1, 2, 3, 4].map((p) => `<button type="button" class="p${p}" data-dr="pri" data-v="${p}" aria-pressed="${t.priority === p}">${E.PRIORITY_NAMES[p]}</button>`).join('')}</div></div>
+<div class="field f-pri"><span class="label">Priority</span><div class="seg pri-seg" role="group" aria-label="Priority">${E.PRIORITIES.map((p) => `<button type="button" class="p${p}" data-dr="pri" data-v="${p}" aria-pressed="${t.priority === p}" title="P${p}">${E.PRIORITY_NAMES[p]}</button>`).join('')}</div></div>
 <div class="field"><label for="drDate">${rep ? 'Next one on' : 'Do on'}</label><div><div class="row"><input id="drDate" class="inp" type="date" data-f="${rep ? 'plan' : 'date'}" value="${(rep ? t.plan : t.date) || ''}"><button type="button" class="chip-btn" data-dr="date" data-v="">${rep ? 'Usual schedule' : 'No date'}</button></div><div class="row" style="margin-top:6px">${dateChips}</div></div></div>
 <div class="field"><label for="drDue">Due</label><div class="row"><input id="drDue" class="inp" type="date" data-f="deadline" value="${t.deadline || ''}">${t.deadline ? '<button type="button" class="chip-btn" data-dr="clear" data-v="deadline">Clear</button>' : ''}</div></div>
 <div class="field"><label for="drTime">At</label><div class="row"><input id="drTime" class="inp" type="time" data-f="time" value="${t.time || ''}">${t.time ? '<button type="button" class="chip-btn" data-dr="clear" data-v="time">Clear</button>' : ''}</div></div>
@@ -1499,8 +1513,10 @@ function openMenu(anchor, id, day) {
   const ctx = ctxNow();
   const inToday = E.dayItems(ctx.s, ctx.idx, today, today, ctx.settings).some((i) => i.id === id && i.status === 'open');
   const weekendKey = E.resolveDate('this weekend', today);
+  // A one-off on today's list: "Not today" (back to Everything else) instead of Today and No date.
+  const offToday = inToday && !rep;
   const opts = [
-    ['Today', today],
+    ...(offToday ? [] : [['Today', today]]),
     ['Tomorrow', E.addDays(today, 1)],
     [E.weekday(today) === 6 || E.weekday(today) === 0 ? 'Next weekend' : 'This weekend', E.weekday(today) === 6 || E.weekday(today) === 0 ? E.resolveDate('next weekend', today) : weekendKey],
     ['Next week', E.resolveDate('next week', today, ws)],
@@ -1516,10 +1532,10 @@ function openMenu(anchor, id, day) {
       : `<button type="button" class="m-st m-part" data-m="part" aria-pressed="false">${I.half}${ps.done ? 'Only partly' : 'Partly done'}</button>`
   }</div>`;
   const m = $('#menu');
-  m.innerHTML = `<div class="sheet-grip" aria-hidden="true"></div>${status}<div class="m-pris" role="group" aria-label="Priority">${[1, 2, 3, 4].map((p) => `<button type="button" class="p${p}" data-m="pri" data-v="${p}" aria-pressed="${t.priority === p}" title="${E.PRIORITY_NAMES[p]}">P${p}</button>`).join('')}</div>
-${rep?.kind === 'daily' ? '' : `${opts.map(([l, v]) => `<button type="button" class="mi" role="menuitem" data-m="move" data-v="${v}">${l === 'Today' ? I.sun : I.calendar}${l}<small>${E.fmtShortDate(v)}</small></button>`).join('')}
+  m.innerHTML = `<div class="sheet-grip" aria-hidden="true"></div>${status}<div class="m-pris" role="group" aria-label="Priority">${E.PRIORITIES.map((p) => `<button type="button" class="p${p}" data-m="pri" data-v="${p}" aria-pressed="${t.priority === p}" title="${E.PRIORITY_NAMES[p]} priority">P${p}</button>`).join('')}</div>
+${rep?.kind === 'daily' ? '' : `${offToday ? `<button type="button" class="mi m-off" role="menuitem" data-m="not-today">${I.offToday}Not today<small>Back to Everything else</small></button>` : ''}${opts.map(([l, v]) => `<button type="button" class="mi" role="menuitem" data-m="move" data-v="${v}">${l === 'Today' ? I.sun : I.calendar}${l}<small>${E.fmtShortDate(v)}</small></button>`).join('')}
 <div class="m-date"><input type="date" class="inp" data-m="pick" aria-label="Pick a date" min="${today}"></div>
-<button type="button" class="mi" role="menuitem" data-m="move" data-v="">${I.x}${rep ? 'Back to its usual schedule' : 'No date'}</button><hr>`}
+${offToday ? '' : `<button type="button" class="mi" role="menuitem" data-m="move" data-v="">${I.x}${rep ? 'Back to its usual schedule' : 'No date'}</button>`}<hr>`}
 ${rep && inToday ? `<button type="button" class="mi" role="menuitem" data-m="skip">${I.skip}Skip today</button>` : ''}
 <button type="button" class="mi" role="menuitem" data-m="timer">${timing ? `${I.stop}Stop timer` : `${I.play}Start timer`}</button>
 <button type="button" class="mi" role="menuitem" data-m="open">${I.list}Details</button>
@@ -1581,6 +1597,8 @@ function onMenu(act, el) {
     const v = el.dataset.v || null;
     store.moveTo(t.id, v);
     undoToast(v ? `Moved to ${relWord(v, today)}` : t.repeat ? 'Back on its usual schedule' : 'Moved to Anytime', lastStep());
+  } else if (act === 'not-today') {
+    notToday(t);
   } else if (act === 'skip') {
     store.skip(t.id, today);
     undoToast(`Skipped “${t.title}” today`, lastStep());
@@ -1622,6 +1640,82 @@ function deleteTask(t) {
 function toggleTimer(id) {
   if (store.state.meta.timer?.id === id) store.stopTimer(true);
   else store.startTimer(id);
+}
+
+// Take something off today in one step. A one-off goes back to Everything else and stays off
+// today's list until tomorrow: Daywell won't put it back or suggest it again today. A daily
+// routine is skipped for today; another repeat moves to tomorrow.
+function notToday(t) {
+  const today = store.today;
+  if (t.repeat?.kind === 'daily') {
+    store.skip(t.id, today);
+    return undoToast(`Skipped “${t.title}” today`, lastStep());
+  }
+  if (t.repeat) {
+    store.moveTo(t.id, E.addDays(today, 1));
+    return undoToast('Moved to tomorrow', lastStep());
+  }
+  // A second time in a week, and Daywell stops adding it by itself for a while (see E.autoPicks).
+  const again = t.priority > 0 && t.priority <= 2 && E.takenOffLately(store.state, t.id, today) >= 1;
+  store.takeOffToday(t.id);
+  undoToast(E.isTop(t) ? 'Off today. It’s your top priority, so it’s back tomorrow.' : again ? 'Off today. Daywell won’t add it by itself for a while.' : 'Off today. It’s in Everything else.', lastStep());
+}
+
+/* ---------- important to-dos go on today ---------- */
+
+// Minutes free for the rest of today around today's events (the window Claude plans in).
+function freeToday(today = store.today) {
+  const evs = google.configured ? google.eventsOn(today).filter((e) => !e.allDay) : [];
+  return E.freeTime({ events: evs, D: today, dayStart: store.settings.dayStart, dayEnd: store.settings.dayEnd, now: new Date() }).free;
+}
+
+// Puts important to-dos on today (see E.autoPicks) as part of a change that's under way: every top
+// priority, plus urgent and high ones that fit. `only`: P1/P2 tasks to consider (all when null).
+// `top`: also any P0 not on today yet (off until the first sync is in, so a P0 another device
+// took off today doesn't come back).
+function placeImportant(s, { only = null, top = true } = {}) {
+  if (s.shared.autoPick === false) return [];
+  const today = store.today;
+  const maybe = s.tasks.some((t) => !t.repeat && !t.date && !t.doneDay && !t.deletedAt && !t.purged && t.priority <= 2 && (t.priority === 0 ? top || only?.has(t.id) : !only || only.has(t.id)));
+  if (!maybe) return [];
+  const picks = E.autoPicks(s, E.buildIndex(s.log), today, s.shared, { free: freeToday(today), only, top });
+  for (const { t, why } of picks) {
+    t.date = today;
+    t.picked = today;
+    if (!E.isTop(t)) t.ai = { note: why, day: today };
+    t.updatedAt = Date.now();
+  }
+  return picks.map(({ t, kind, when }) => ({ id: t.id, title: t.title, kind, when }));
+}
+
+// What went on today by itself, with a one-tap way to take it back off.
+function announcePlaced(picks, step = null) {
+  if (!picks?.length) return;
+  if (picks.length > 1) return toast(`Put ${picks.length} important to-dos on today`, step ? { label: 'Undo', run: () => undoWithToast(step) } : null);
+  const p = picks[0];
+  const why = { top: 'it’s your top priority', due: `it’s due ${p.when} and fits`, urgent: 'it’s urgent and fits', high: 'it’s high priority and fits' }[p.kind] || 'it fits';
+  const name = p.title.length > 40 ? `${p.title.slice(0, 38).trim()}…` : p.title;
+  toast(`“${name}” is on today: ${why}.`, { label: 'Not today', run: () => store.task(p.id) && notToday(store.task(p.id)) });
+}
+
+// Once a day, after the first sync (so what another device did is in): important to-dos go on
+// today when they fit. Something taken off today on any device stays off. If another device
+// already put things on today, this one only makes sure the top priorities are there.
+function maybeAutoPick() {
+  if (!ui.ready || store.settings.autoPick === false) return;
+  const today = store.today;
+  if (store.device.pickedOn === today) return;
+  store.setDevice({ pickedOn: today });
+  // Turning it on in Settings asks for a full pass now.
+  const only = !ui.pickAll && store.state.tasks.some((t) => t.picked === today) ? new Set() : null;
+  ui.pickAll = false;
+  if (!E.autoPicks(store.state, E.buildIndex(store.state.log), today, store.settings, { free: freeToday(today), only }).length) return;
+  let picks = [];
+  const before = store.undoStack.length;
+  store.transact('Put important to-dos on today', (s) => {
+    picks = placeImportant(s, { only });
+  });
+  announcePlaced(picks, store.undoStack.length > before ? lastStep() : null);
 }
 
 function toggleCheck(li) {
@@ -1675,7 +1769,7 @@ function addFromInput() {
   const again = [];
   for (const l of lines) {
     const p = E.parseQuick(l, today, { weekStart: ws });
-    const f = { title: p.title, date: p.date, deadline: p.deadline, time: p.time, estMin: p.estMin, estMax: p.estMax, priority: p.priority || 3, repeat: p.repeat, area: p.area, optional: p.optional };
+    const f = { title: p.title, date: p.date, deadline: p.deadline, time: p.time, estMin: p.estMin, estMax: p.estMax, priority: p.priority ?? 3, repeat: p.repeat, area: p.area, optional: p.optional };
     const k = E.sameTitleKey(f.title);
     if (!k || seen.has(k)) continue;
     seen.add(k);
@@ -1961,16 +2055,17 @@ function applyPlan(data, ids, today) {
     };
     const pulled = [];
     const deferred = [];
+    const off = E.takenOff(s, today);
     for (const p of (data.pull || []).slice(0, 3)) {
       const t = find(p.id);
-      if (!t || t.doneDay) continue;
+      if (!t || t.doneDay || off.has(t.id)) continue;
       moveTask(s, t, today, today);
       if (p.reason) t.ai = { note: String(p.reason).slice(0, 120), day: today };
       pulled.push({ id: t.id, reason: p.reason });
     }
     for (const d of data.defer || []) {
       const t = find(d.id);
-      if (!t || t.repeat || t.priority === 1 || (t.deadline && t.deadline <= today) || t.doneDay) continue;
+      if (!t || t.repeat || t.priority <= 1 || (t.deadline && t.deadline <= today) || t.doneDay) continue;
       const to = E.isKey(d.to) && d.to > today ? d.to : null;
       moveTask(s, t, to, today);
       deferred.push({ id: t.id, to, reason: d.reason });
@@ -2130,6 +2225,7 @@ function renderSettings() {
 <section class="st-sec" id="st-day"><h3>Your day</h3><p>Used to greet you and to plan around your free time.</p>
 <div class="st-row"><label for="st-name">Your name</label><div class="row"><input id="st-name" class="inp" autocomplete="given-name" placeholder="First name" value="${esc(sh.name || '')}"></div></div>
 <div class="st-row"><label for="st-ds">Day starts</label><div class="row"><input id="st-ds" type="time" class="inp" value="${sh.dayStart}"><span>and ends</span><input id="st-de" type="time" class="inp" value="${sh.dayEnd}"></div></div>
+<div class="st-row"><label for="st-pick">Priorities</label><div class="row"><input type="checkbox" class="switch" id="st-pick" ${sh.autoPick !== false ? 'checked' : ''}><span>Put top, urgent and high priority to-dos on today when they fit</span></div></div>
 <div class="st-row"><label for="st-roll">New day begins</label><div class="row"><select id="st-roll" class="inp">${[0, 1, 2, 3, 4, 5, 6].map((h) => `<option value="${h}"${h === (sh.rollHour ?? 4) ? ' selected' : ''}>${h === 0 ? 'At midnight' : `At ${h} AM`}</option>`).join('')}</select><span class="dr-hint" style="margin:0">Late nights still count as the same day.</span></div></div>
 <div class="st-row"><label>Week starts on</label><div class="seg" role="group">${[
     [1, 'Monday'],
@@ -2405,6 +2501,14 @@ function onSettingsChange(e) {
   }
   if (el.id === 'st-name') return store.setShared({ name: el.value.trim().slice(0, 40) });
   if (el.id === 'st-auto') return store.setShared({ autoPlan: el.checked });
+  if (el.id === 'st-pick') {
+    // Turned on: today gets its pass when Settings closes.
+    if (el.checked) {
+      ui.pickAll = true;
+      store.setDevice({ pickedOn: null });
+    }
+    return store.setShared({ autoPick: el.checked });
+  }
   if (el.id === 'st-autoh') return store.setShared({ autoPlanHour: Number(el.value) });
   if (el.id === 'st-ds' && E.isTime(el.value)) return store.setShared({ dayStart: el.value });
   if (el.id === 'st-de' && E.isTime(el.value)) return store.setShared({ dayEnd: el.value });
@@ -2613,11 +2717,15 @@ async function bringBack(snap, when, { ask = true } = {}) {
   }
   await Backup.save(store.state, 'before-restore', { force: true });
   const { state: next } = E.recoverFrom(store.state, snap);
-  store.transact(`Brought back ${what}`, (s) => {
-    s.tasks = next.tasks;
-    s.log = next.log;
-    s.meta.bdays = next.meta.bdays || {};
-  });
+  store.transact(
+    `Brought back ${what}`,
+    (s) => {
+      s.tasks = next.tasks;
+      s.log = next.log;
+      s.meta.bdays = next.meta.bdays || {};
+    },
+    { place: false },
+  );
   undoToast(`Brought back ${what}`, lastStep());
   if ($('#settings').open) renderSettings();
 }
@@ -2845,7 +2953,7 @@ function swipeActions(g) {
   const t = store.task(g.id);
   // A daily routine is on every day, so "later" means skipping this one.
   if (g.list.dataset.list === 'day' && D >= today && t?.repeat?.kind === 'daily') return { skip: D, label: D === today ? 'Skip today' : 'Skip', icon: I.skip };
-  if (g.list.dataset.list === 'day' && D === today && t && !t.repeat && !t.deadline) return { day: null, label: 'Not today', icon: I.x };
+  if (g.list.dataset.list === 'day' && D === today && t && !t.repeat) return { off: true, label: 'Not today', icon: I.offToday };
   if (g.list.dataset.list === 'day' && D >= today) {
     const next = E.addDays(D, 1);
     return { day: next, label: next === E.addDays(today, 1) ? 'Tomorrow' : E.fmtRelDay(next, today), icon: I.calendar };
@@ -2917,6 +3025,8 @@ function swipeDo(g, dir) {
   } else if (g.move.skip) {
     store.skip(t.id, g.move.skip);
     undoToast(`Skipped “${t.title}”${g.move.skip === today ? ' today' : ''}`, lastStep());
+  } else if (g.move.off) {
+    notToday(t);
   } else {
     store.moveTo(t.id, g.move.day);
     undoToast(g.move.day ? `Moved to ${relWord(g.move.day, today)}` : 'Moved to Everything else', lastStep());
@@ -3084,6 +3194,8 @@ function onPointerUp(e) {
   } else {
     if (d.src === list) return render();
     const D = list.dataset.day || null;
+    // Dragged from today into Everything else: off today, even if it's due.
+    if (!D && !t.repeat && d.src.dataset.list === 'day' && d.src.dataset.day === today) return notToday(t);
     if (t.repeat && t.repeat.kind !== 'weekflex' && t.repeat.kind !== 'interval') {
       toast('Repeating tasks follow their schedule. Use Skip in the menu to skip a day.');
       return render();
@@ -3202,6 +3314,10 @@ function onClick(e) {
     case 'to-today':
       store.moveTo(id, today);
       return undoToast('Moved to today', lastStep());
+    case 'not-today': {
+      const t = store.task(id);
+      return t && notToday(t);
+    }
     case 'pull': {
       store.moveTo(id, today, { label: 'Added to today' });
       return undoToast('Added to today', lastStep());
@@ -3350,7 +3466,7 @@ function onAI(act, el) {
         t.again = t.again.n > 1 ? { ...t.again, n: t.again.n - 1 } : null;
         t.updatedAt = Date.now();
       }
-      s.tasks.push(E.normalizeTask({ title: p.title || orig.title, date: p.date, deadline: p.deadline, time: p.time, estMin: p.estMin, estMax: p.estMax, priority: p.priority || 3, repeat: p.repeat, area: orig.area, optional: p.optional, src: 'ai', createdAt: Date.now(), updatedAt: Date.now() }, today));
+      s.tasks.push(E.normalizeTask({ title: p.title || orig.title, date: p.date, deadline: p.deadline, time: p.time, estMin: p.estMin, estMax: p.estMax, priority: p.priority ?? 3, repeat: p.repeat, area: orig.area, optional: p.optional, src: 'ai', createdAt: Date.now(), updatedAt: Date.now() }, today));
     });
     m.split = true;
     undoToast('Added as its own task', lastStep());
@@ -3605,6 +3721,7 @@ function bindEvents() {
   settings.addEventListener('close', () => {
     saveKeyField();
     render();
+    maybeAutoPick();
     maybeAutoPlan();
   });
   settings.addEventListener('click', (e) => {
@@ -3631,6 +3748,7 @@ function bindEvents() {
         google.sync();
         google.refreshEvents();
       }
+      maybeAutoPick();
       maybeAutoPlan();
     }
   });
@@ -3665,6 +3783,8 @@ function boot() {
     if (day) ui.fresh.set(id, Date.now());
     return moveTo(id, day, ...rest);
   };
+  // A task you add or make more important goes on today when it matters and fits.
+  store.autoPlace = (s, fresh) => placeImportant(s, { only: fresh, top: !!ui.ready });
   store.subscribe((reason) => {
     if (reason === 'device') {
       renderTop();
@@ -3672,6 +3792,12 @@ function boot() {
     }
     if (reason === 'events') ensureBirthdays();
     render();
+    if (store.placed?.length) {
+      // After whatever the change itself says, so this is the message that stays up.
+      const picks = store.placed;
+      store.placed = null;
+      setTimeout(() => announcePlaced(picks), 0);
+    }
     if ((reason === 'change' || reason === 'external') && google.configured && store.device.sync) {
       clearTimeout(ui.syncTimer);
       ui.syncTimer = setTimeout(() => google.sync(), 2500);
@@ -3692,6 +3818,7 @@ function boot() {
       if (ui.day === ui.lastToday) ui.day = null;
     }
     if (!drag.s && !document.hidden) render();
+    maybeAutoPick();
     maybeAutoPlan();
     if (Date.now() - (ui.lastBackupAt || 0) > 5 * 60000) autoBackup();
   }, 60000);
@@ -3706,10 +3833,16 @@ function boot() {
       google.refreshEvents();
     }
   }, 60000);
+  // Once the first sync is in (or has taken too long), today can get its important to-dos and plan.
+  const ready = () => {
+    ui.ready = true;
+    maybeAutoPick();
+    maybeAutoPlan();
+  };
   if (google.configured) {
     const first = Promise.allSettled([google.sync(), google.refreshEvents(true)]);
-    Promise.race([first, new Promise((r) => setTimeout(r, 6000))]).then(() => maybeAutoPlan());
-  } else setTimeout(maybeAutoPlan, 400);
+    Promise.race([first, new Promise((r) => setTimeout(r, 6000))]).then(ready);
+  } else setTimeout(ready, 400);
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker
       .register('sw.js', { updateViaCache: 'none' })
