@@ -7,7 +7,7 @@ import { I } from './icons.js';
 import * as Backup from './backup.js';
 
 // Bump with sw.js (CACHE) and version.json on every release; a test keeps the three in step.
-const APP_VERSION = 16;
+const APP_VERSION = 17;
 
 const store = new Store();
 const google = new Google(store);
@@ -154,7 +154,6 @@ function restoreComposer({ input: text, mode }) {
   if (!text) return;
   if (!el.value.includes(text)) el.value = el.value.trim() ? `${el.value.replace(/\s+$/, '')}\n${text}` : text;
   ui.restored = { text, mode };
-  if (mode === 'ask') ui.modeOverride = 'ask';
   autoGrow();
   renderParseChips();
   const box = $('#composer');
@@ -1160,44 +1159,22 @@ function renderComposerMeta() {
   renderParseChips();
 }
 
-// Plain tasks are added straight away; lists, questions and requests go to Claude.
-function autoMode(v) {
-  if (!store.device.apiKey) return 'add';
-  const t = v.trim();
-  if (!t) return 'add';
-  if (t.split('\n').filter((l) => l.trim()).length > 1) return 'ask';
-  if (t.split(/[,;]+|\s+(?:and then|then|also)\s+/i).filter((x) => x.trim().length > 1).length >= 3) return 'ask';
-  if (/\?\s*$/.test(t)) return 'ask';
-  if (/^(please\s+)?(move|delete|remove|finish|complete|mark|reschedule|push|postpone|rename|change|clear|cancel|plan|sort|organi[sz]e|prioriti[sz]e|what|when|which|how|should|can you|could you|help me|i have|i need to|i want to)\b/i.test(t)) return 'ask';
-  // Progress reports ("did half of the bio review", "finished laundry") aren't new tasks.
-  if (/^(i\s+)?(did|done|finished|started|worked on|partly|partially|half of|halfway|made progress|got through|got some)\b/i.test(t)) return 'ask';
-  if (t.length > 100) return 'ask';
-  return 'add';
-}
-function sendMode() {
-  const v = $('#input').value;
-  if (!store.device.apiKey || !v.trim()) return 'add';
-  return ui.modeOverride || autoMode(v);
-}
+// Enter adds what you typed as it is; Claude only gets it when you ask (Ctrl/⌘ + Enter, or the
+// Claude button next to +).
 function send() {
-  if (sendMode() === 'ask') return askClaude();
   return addFromInput();
 }
 function renderSendBtn() {
-  const btn = $('#addBtn');
-  const mode = sendMode();
-  const busy = ui.ai?.status === 'busy';
-  btn.classList.toggle('ai', mode === 'ask');
-  btn.classList.toggle('busy', busy && mode === 'ask');
-  btn.innerHTML = mode === 'ask' ? I.spark : I.plus;
-  btn.setAttribute('aria-label', mode === 'ask' ? 'Send to Claude' : 'Add task');
-  btn.title = mode === 'ask' ? 'Claude sorts it (Enter)' : 'Add (Enter)';
+  const ask = $('#askBtn');
+  ask.hidden = !store.device.apiKey;
+  ask.classList.toggle('busy', ui.ai?.status === 'busy');
+  ask.innerHTML = I.spark;
+  ask.title = `Ask Claude (${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'} + Enter)`;
 }
 
 function renderParseChips() {
   const v = $('#input').value;
   const el = $('#parseChips');
-  if (!v.trim()) ui.modeOverride = null;
   if (ui.restored && !v.includes(ui.restored.text)) ui.restored = null;
   renderSendBtn();
   const r = ui.restored;
@@ -1206,16 +1183,9 @@ function renderParseChips() {
     el.innerHTML = '';
     return;
   }
-  const hasKey = !!store.device.apiKey;
-  const mode = sendMode();
-  if (mode === 'ask') {
-    const n = v.split(/\n|[,;]+/).filter((x) => x.trim().length > 1).length;
-    el.innerHTML = `${back}<span class="pc ai">${I.spark}${n >= 2 ? `Claude sorts these ${n}` : 'Claude takes it from here'}</span><button type="button" class="pc mode" data-act="mode" data-v="add">Add as is</button>`;
-    return;
-  }
   const lines = v.split('\n').filter((l) => l.trim());
   const chips = lines.length > 1 ? `<span class="pc">${lines.length} tasks</span>` : E.parseQuick(v, store.today, { weekStart: store.settings.weekStart }).chips.map((c) => `<span class="pc">${esc(c.label)}</span>`).join('');
-  el.innerHTML = `${back}${chips}${hasKey ? `<button type="button" class="pc mode" data-act="mode" data-v="ask">${I.spark}Ask Claude</button>` : ''}`;
+  el.innerHTML = `${back}${chips}`;
 }
 
 function autoGrow() {
@@ -3372,11 +3342,6 @@ function onClick(e) {
     case 'target':
       store.setDevice({ addTarget: store.device.addTarget === 'day' ? 'anytime' : 'day' });
       return renderComposerMeta();
-    case 'mode':
-      ui.modeOverride = a.dataset.v;
-      renderParseChips();
-      if (!coarse()) $('#input').focus();
-      return;
     case 'ask':
       return askClaude();
     case 'seed': {
@@ -3667,6 +3632,7 @@ function bindEvents() {
   });
   // Tapping + keeps the keyboard up, so you can add several tasks in a row.
   $('#addBtn').addEventListener('mousedown', (e) => e.preventDefault());
+  $('#askBtn').addEventListener('mousedown', (e) => e.preventDefault());
   $('#composer').addEventListener('submit', (e) => {
     e.preventDefault();
     send();
@@ -3767,7 +3733,7 @@ function staticChrome() {
   $('#addBtn').innerHTML = I.plus;
   for (const s of $$('[data-ico]')) s.innerHTML = I[s.dataset.ico] || '';
   $('#allCol').innerHTML = `<header class="all-head"><h2>Everything else</h2><div class="search">${I.search}<input id="search" type="search" placeholder="Search" aria-label="Search tasks" autocomplete="off"></div></header><div class="area-chips" id="areaChips"></div><div id="allList"></div>`;
-  $('#input').placeholder = isMobile() ? 'Add a task or a list…' : 'Add a task, or type a whole list for Claude…';
+  $('#input').placeholder = isMobile() ? 'Add a task…' : 'Add a task, or Ctrl/⌘ + Enter to ask Claude…';
 }
 
 function boot() {

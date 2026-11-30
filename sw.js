@@ -1,5 +1,5 @@
 // Daywell service worker: works offline, always prefers the freshest version when online.
-const CACHE = 'daywell-v16';
+const CACHE = 'daywell-v17';
 const ASSETS = [
   './',
   'index.html',
