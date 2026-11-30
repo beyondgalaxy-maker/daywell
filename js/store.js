@@ -59,7 +59,7 @@ export const storage = {
 };
 
 export function emptyState() {
-  return { v: 1, tasks: [], log: [], meta: { order: {}, plans: {}, sorted: {}, bdays: {}, dismiss: {}, timer: null, seeded: false }, shared: { ...DEFAULT_SHARED } };
+  return { v: 1, tasks: [], log: [], meta: { order: {}, plans: {}, sorted: {}, bdays: {}, dismiss: {}, journal: [], timer: null, seeded: false }, shared: { ...DEFAULT_SHARED } };
 }
 
 export function repairState(s) {
@@ -74,6 +74,7 @@ export function repairState(s) {
     sorted: m.sorted && typeof m.sorted === 'object' ? m.sorted : {},
     bdays: m.bdays && typeof m.bdays === 'object' ? m.bdays : {},
     dismiss: m.dismiss && typeof m.dismiss === 'object' ? m.dismiss : {},
+    journal: Array.isArray(m.journal) ? m.journal.filter((j) => j && j.id && j.at) : [],
     timer: m.timer || null,
     seeded: !!m.seeded,
   };
@@ -186,14 +187,17 @@ export class Store {
   // put things back where they came from when the step is undone.
   // `place: false`: tasks this step adds aren't offered for today (a restore brings back what was
   // missing; it shouldn't also rearrange the day).
-  transact(label, fn, { undoable = true, meta = null, place = true } = {}) {
+  // `by`: who made the change, for the activity list in History: 'you', 'claude' or 'daywell'.
+  transact(label, fn, { undoable = true, meta = null, place = true, by = 'you' } = {}) {
     const stamps = stampsOf(this.state);
     const today = this.today;
     const was = marksOf(this.state, today);
+    const prev = snapshotOf(this.state);
     const before = undoable ? clone({ tasks: this.state.tasks, log: this.state.log, meta: this.state.meta }) : null;
     const result = fn(this.state);
     this.followUp(this.state, was, today, place);
     keepStampsMonotonic(this.state, stamps);
+    this.record(label, prev, by);
     if (undoable) {
       const diff = diffStates(before, this.state);
       if (diff.count) {
@@ -223,6 +227,16 @@ export class Store {
     const placed = this.autoPlace?.(s, fresh);
     if (placed?.length) this.placed = [...(this.placed || []), ...placed];
   }
+  // Marks which parts of each task this change touched (so syncing keeps every device's changes,
+  // see E.mergeTask) and adds a line to the activity list that History shows.
+  record(label, prev, by) {
+    const items = stampAndDescribe(this.state, prev);
+    if (!items.length) return;
+    const j = { id: E.uid('j'), at: Date.now(), by, dev: this.deviceName || '', label: String(label || '').slice(0, 140), items: items.slice(0, 40) };
+    const list = this.state.meta.journal || (this.state.meta.journal = []);
+    list.push(j);
+    if (list.length > JOURNAL_MAX) list.splice(0, list.length - JOURNAL_MAX);
+  }
   canUndo() {
     return this.undoStack.length > 0;
   }
@@ -232,10 +246,12 @@ export class Store {
     const stamps = stampsOf(this.state);
     const today = this.today;
     const was = marksOf(this.state, today);
+    const prev = snapshotOf(this.state);
     applyDiff(this.state, step.diff, 'before');
     // Undoing something that put a task on today takes it off today, for the rest of the day.
     rememberTakenOff(this.state, was, today);
     keepStampsMonotonic(this.state, stamps);
+    this.record(`Undid: ${step.label}`, prev, 'you');
     this.redoStack.push(step);
     this.persist();
     this.emit('change');
@@ -248,9 +264,11 @@ export class Store {
     const stamps = stampsOf(this.state);
     const today = this.today;
     const was = marksOf(this.state, today);
+    const prev = snapshotOf(this.state);
     applyDiff(this.state, step.diff, 'after');
     rememberTakenOff(this.state, was, today);
     keepStampsMonotonic(this.state, stamps);
+    this.record(`Redid: ${step.label}`, prev, 'you');
     this.undoStack.push(step);
     this.persist();
     this.emit('change');
@@ -423,6 +441,51 @@ export class Store {
     });
   }
 }
+
+// What every task and log entry looked like before a change, to tell what it changed.
+function snapshotOf(s) {
+  return { tasks: new Map(s.tasks.map((t) => [t.id, JSON.stringify(t)])), log: new Set(s.log.map((e) => `${e.id}:${e.deleted ? 1 : 0}`)) };
+}
+export const JOURNAL_MAX = 400;
+// The parts worth listing in History (Claude's notes and "brought up again" are just noise there).
+const QUIET_PARTS = new Set(['ai', 'again']);
+// Stamps the parts each task changed with the change's time, and describes the change: per task,
+// the parts' values before and after.
+function stampAndDescribe(s, prev) {
+  const items = [];
+  for (const t of s.tasks) {
+    const old = prev.tasks.get(t.id);
+    const now = JSON.stringify(t);
+    if (old === now) continue;
+    const o = old ? JSON.parse(old) : null;
+    if (t.purged) {
+      if (o && !o.purged) items.push({ id: t.id, title: o.title, kind: o.deletedAt ? 'purged' : 'gone' });
+      continue;
+    }
+    const parts = E.changedParts(o, t);
+    if (!parts.length) continue;
+    if (o && !(t.updatedAt > o.updatedAt)) t.updatedAt = Math.max(Date.now(), (o.updatedAt || 0) + 1);
+    const fs = { ...(o?.fs || {}) };
+    for (const [k, v] of Object.entries(t.fs || {})) fs[k] = Math.max(fs[k] || 0, v);
+    for (const p of parts) fs[p] = t.updatedAt;
+    t.fs = fs;
+    if (!o) {
+      items.push({ id: t.id, title: t.title, kind: 'new' });
+      continue;
+    }
+    const ch = parts.filter((p) => !QUIET_PARTS.has(p)).map((p) => [p, pick(o, p), pick(t, p)]);
+    if (ch.length) items.push({ id: t.id, title: t.title, kind: 'edit', ch });
+  }
+  for (const e of s.log) {
+    const key = `${e.id}:${e.deleted ? 1 : 0}`;
+    if (prev.log.has(key)) continue;
+    if (!e.deleted && prev.log.has(`${e.id}:1`)) continue;
+    const t = s.tasks.find((x) => x.id === e.task);
+    items.push({ id: e.task, title: t?.title || e.title || '', kind: e.deleted ? 'undone' : e.skip ? 'skip' : e.part ? 'part' : 'did', day: e.day });
+  }
+  return items;
+}
+const pick = (t, part) => Object.fromEntries(E.TASK_PARTS[part].map((f) => [f, t[f] ?? null]));
 
 // Where each task stood before a change: whether it was on today's list (a one-off by its date or
 // deadline), and its date, deadline and priority.

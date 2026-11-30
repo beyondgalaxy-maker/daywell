@@ -412,6 +412,7 @@ export function normalizeTask(input, today) {
     ai: input.ai && (input.ai.note || input.ai.focus) ? { note: String(input.ai.note || '').slice(0, 240), day: input.ai.day || today, focus: !!input.ai.focus } : null,
     auto: input.auto && input.auto.kind === 'birthday' && isKey(input.auto.day) ? { kind: 'birthday', day: input.auto.day, who: String(input.auto.who || '').slice(0, 80) } : null,
     picked: isKey(input.picked) ? input.picked : null, // the day Daywell put it on today by itself
+    ...(input.fs && typeof input.fs === 'object' ? { fs: { ...input.fs } } : {}), // when each part last changed (see mergeTask)
     src: input.src === 'ai' ? 'ai' : 'manual',
     createdAt: Number(input.createdAt) || now,
     updatedAt: Number(input.updatedAt) || now,
@@ -1201,14 +1202,70 @@ function pickNewer(x, y) {
   if (a !== b) return b > a ? y : x;
   return JSON.stringify(y) > JSON.stringify(x) ? y : x; // deterministic tie-break
 }
-function mergeById(a = [], b = []) {
+function mergeById(a = [], b = [], merge = pickNewer) {
   const m = new Map();
   for (const x of a) m.set(x.id, x);
   for (const y of b) {
     const x = m.get(y.id);
-    m.set(y.id, x ? pickNewer(x, y) : y);
+    m.set(y.id, x ? merge(x, y) : y);
   }
   return [...m.values()];
+}
+
+// The parts of a task that change together. Each part remembers when it last changed (t.fs), so
+// two devices that changed different parts of the same task both keep their change: a device
+// with an old copy that only moved a task can't also undo its new priority or title.
+export const TASK_PARTS = {
+  title: ['title'],
+  notes: ['notes'],
+  priority: ['priority'],
+  area: ['area'],
+  est: ['estMin', 'estMax'],
+  optional: ['optional'],
+  when: ['date', 'plan', 'picked', 'bumps'],
+  deadline: ['deadline'],
+  time: ['time'],
+  repeat: ['repeat', 'start', 'paused'],
+  done: ['doneDay', 'doneAt', 'spent', 'spentLogged'],
+  deleted: ['deletedAt'],
+  ai: ['ai'],
+  again: ['again'],
+};
+const PART_OF = Object.fromEntries(Object.entries(TASK_PARTS).flatMap(([p, fs]) => fs.map((f) => [f, p])));
+const val = (x) => JSON.stringify(x ?? null);
+// Missing, false, 0 and "" all mean "nothing" here (an older save may leave a field out), except
+// for priority, where 0 is the top.
+const same = (f, a, b) => (f === 'priority' ? val(a) === val(b) : val(a || null) === val(b || null));
+// Parts of a task that differ between two versions of it.
+export function changedParts(before, after) {
+  if (!before) return Object.keys(TASK_PARTS);
+  return Object.keys(TASK_PARTS).filter((p) => TASK_PARTS[p].some((f) => !same(f, before[f], after[f])));
+}
+// When a part of this version last changed. A version saved before parts were tracked counts as
+// changed entirely when it was saved.
+const partStamp = (t, p) => (t.fs ? t.fs[p] || 0 : t.updatedAt || 0);
+export function mergeTask(x, y) {
+  if (x.purged || y.purged || (!x.fs && !y.fs)) return pickNewer(x, y);
+  const base = pickNewer(x, y);
+  const out = { ...base, fs: { ...(base.fs || {}) } };
+  let mixed = false;
+  for (const [p, fields] of Object.entries(TASK_PARTS)) {
+    const a = partStamp(x, p);
+    const b = partStamp(y, p);
+    const from = a === b ? base : a > b ? x : y;
+    if (from !== base) {
+      for (const f of fields) if (val(out[f]) !== val(from[f])) {
+        if (from[f] === undefined) delete out[f];
+        else out[f] = JSON.parse(JSON.stringify(from[f]));
+        mixed = true;
+      }
+    }
+    const st = Math.max(a, b);
+    if (st) out.fs[p] = st;
+  }
+  // A mix of both is newer than either, so every device settles on it.
+  if (mixed) out.updatedAt = Math.max(x.updatedAt || 0, y.updatedAt || 0) + 1;
+  return out;
 }
 function mergeKeyed(a = {}, b = {}, stamp = 'at') {
   const out = { ...a };
@@ -1228,7 +1285,7 @@ export function mergeStates(local, remote) {
   const shared = (remote.shared?.updatedAt || 0) > (local.shared?.updatedAt || 0) ? remote.shared : local.shared;
   return {
     v: 1,
-    tasks: mergeById(local.tasks, remote.tasks),
+    tasks: mergeById(local.tasks, remote.tasks, mergeTask),
     log: mergeById(local.log, remote.log),
     meta: {
       order: mergeKeyed(lm.order, rm.order),
@@ -1236,11 +1293,19 @@ export function mergeStates(local, remote) {
       sorted: mergeKeyed(lm.sorted, rm.sorted),
       bdays: mergeKeyed(lm.bdays, rm.bdays),
       dismiss,
+      journal: mergeJournal(lm.journal, rm.journal),
       timer,
       seeded: !!(lm.seeded || rm.seeded),
     },
     shared,
   };
+}
+
+// Every device's activity, oldest first, newest 400 kept.
+function mergeJournal(a = [], b = []) {
+  const m = new Map();
+  for (const j of [...(a || []), ...(b || [])]) if (j?.id) m.set(j.id, j);
+  return [...m.values()].sort((x, y) => x.at - y.at || (x.id < y.id ? -1 : 1)).slice(-400);
 }
 
 // Stable fingerprint of the synced data, to skip no-op uploads.
@@ -1268,6 +1333,7 @@ export function prune(state, today, now = Date.now()) {
     const m = state.meta?.[key];
     if (m) for (const d of Object.keys(m)) if (d < oldest) delete m[d];
   }
+  if (Array.isArray(state.meta?.journal)) state.meta.journal = state.meta.journal.filter((j) => j.at > now - 30 * DAY_MS);
   return state;
 }
 export function purgedShell(t, now = Date.now()) {

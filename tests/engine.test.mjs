@@ -694,3 +694,70 @@ test('undoing something that put a task on today takes it off today, so it is no
   st.undo();
   assert.equal(st.task(id).date, day, 'undoing the take-off puts it back');
 });
+
+test('a device with an old copy can no longer undo changes made elsewhere', () => {
+  // Phone makes a task top priority; a laptop that slept through it plans the day on its old copy.
+  const phone = new Store();
+  const day = phone.today;
+  phone.addTasks([{ title: 'Schedule send research', priority: 3, estMin: 15, estMax: 30 }]);
+  const id = phone.state.tasks[0].id;
+  const laptop = new Store();
+  laptop.replaceState(JSON.parse(JSON.stringify(phone.state)), 'sync');
+  phone.updateTask(id, { priority: 0, title: 'Schedule send research to prof' });
+  laptop.transact('your day plan', (s) => {
+    const t = s.tasks.find((x) => x.id === id);
+    t.ai = { note: 'Quick one', day };
+    t.date = E.addDays(day, 2);
+    t.updatedAt = Date.now() + 5000; // even if its clock runs ahead
+  }, { by: 'claude' });
+  const a = E.mergeStates(phone.state, laptop.state);
+  const b = E.mergeStates(laptop.state, phone.state);
+  for (const m of [a, b]) {
+    const t = m.tasks.find((x) => x.id === id);
+    assert.equal(t.priority, 0, 'the phone’s priority stays');
+    assert.equal(t.title, 'Schedule send research to prof', 'and its new title');
+    assert.equal(t.date, E.addDays(day, 2), 'the laptop’s move stays too');
+    assert.equal(t.ai.note, 'Quick one');
+  }
+  assert.deepEqual(a.tasks, b.tasks, 'both devices settle on the same thing');
+  // Merging again changes nothing.
+  assert.deepEqual(E.mergeStates(a, laptop.state).tasks, a.tasks);
+});
+
+test('the same part changed on two devices: the later change wins; old saves count as whole', () => {
+  const x = { id: 't', title: 'A', priority: 3, updatedAt: 100, fs: { priority: 100, title: 50 } };
+  const y = { id: 't', title: 'B', priority: 1, updatedAt: 90, fs: { priority: 90, title: 90 } };
+  const m = E.mergeTask(x, y);
+  assert.equal(m.priority, 3);
+  assert.equal(m.title, 'B');
+  assert.ok(m.updatedAt > 100, 'a mix is newer than both');
+  // A version saved by an older app has no part stamps: all of it is as new as its save.
+  const legacy = { id: 't', title: 'C', priority: 2, updatedAt: 95 };
+  const m2 = E.mergeTask(x, legacy);
+  assert.equal(m2.priority, 3, 'stamped later than the old save');
+  assert.equal(m2.title, 'C', 'the old save changed the title after this one did');
+  // Deleted forever beats edits, as before.
+  assert.equal(E.mergeTask(x, { id: 't', purged: true, title: '', updatedAt: 120 }).purged, true);
+});
+
+test('every change is listed with what it was before, and undo and redo are listed too', () => {
+  const st = new Store();
+  st.deviceName = 'phone';
+  st.addTasks([{ title: 'Send stuff to prof', priority: 0 }]);
+  const id = st.state.tasks.find((t) => t.title === 'Send stuff to prof').id;
+  st.updateTask(id, { priority: 3 });
+  st.deleteTask?.(id) ?? st.transact('Deleted', (s) => { s.tasks.find((t) => t.id === id).deletedAt = Date.now(); });
+  st.undo();
+  const j = st.state.meta.journal;
+  assert.equal(j[0].items[0].kind, 'new');
+  assert.equal(j[0].dev, 'phone');
+  const pri = j.find((e) => e.items.some((it) => it.ch?.some(([p]) => p === 'priority')));
+  assert.deepEqual(pri.items[0].ch.find(([p]) => p === 'priority').slice(1), [{ priority: 0 }, { priority: 3 }]);
+  assert.ok(j.some((e) => e.items.some((it) => it.ch?.some(([p, , to]) => p === 'deleted' && to.deletedAt))), 'the delete');
+  assert.ok(j.at(-1).label.startsWith('Undid'), 'the undo');
+  assert.equal(st.task(id).fs.priority > 0, true, 'parts are stamped');
+  // Journals from two devices merge, newest kept.
+  const merged = E.mergeStates(st.state, { ...st.state, meta: { ...st.state.meta, journal: [{ id: 'j_x', at: 1, by: 'you', label: 'old', items: [] }] } });
+  assert.equal(merged.meta.journal[0].id, 'j_x');
+  assert.equal(merged.meta.journal.length, j.length + 1);
+});

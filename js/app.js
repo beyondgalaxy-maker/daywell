@@ -7,7 +7,7 @@ import { I } from './icons.js';
 import * as Backup from './backup.js';
 
 // Bump with sw.js (CACHE) and version.json on every release; a test keeps the three in step.
-const APP_VERSION = 17;
+const APP_VERSION = 18;
 
 const store = new Store();
 const google = new Google(store);
@@ -448,7 +448,7 @@ function ensureBirthdays() {
         }
       }
     },
-    { undoable: false },
+    { undoable: false, by: 'daywell' },
   );
 }
 
@@ -1128,8 +1128,119 @@ function renderHistory(ctx) {
   $('#viewHistory').innerHTML = `<div class="page"><div class="page-head"><h1>History</h1></div>
 <div class="h-stats"><div class="h-stat"><b>${weekDone}</b><span>done this week</span></div>${weekMins ? `<div class="h-stat"><b>${E.fmtMins(weekMins)}</b><span>timed this week</span></div>` : ''}${sched ? `<div class="h-stat"><b>${Math.round((hit / sched) * 100)}%</b><span>of routines kept this week</span></div>` : ''}<div class="h-stat"><b>${doneEntries.length}</b><span>done in total</span></div></div>
 <div class="heat" aria-label="Tasks done per day">${heat}</div>
+<section class="journal"><h3 class="list-head">What changed</h3><p class="muted-note">Everything that changed your tasks, on any device: who did it, and what it was before. Red marks a priority going down, a deletion, or something leaving today.</p>${journalHtml(today)}</section>
 ${patternsHtml(ctx)}<div class="h-grid"><section>${rr ? `<h3 class="list-head">Routines, last 14 days</h3>${rr}` : '<h3 class="list-head">Routines</h3><p class="muted-note">Repeating tasks show their streaks here.</p>'}${trashHtml}</section>
 <section><h3 class="list-head">Done</h3>${logHtml || '<p class="muted-note">Finished tasks show up here, day by day.</p>'}</section></div></div>`;
+}
+
+/* ---------- what changed ---------- */
+
+const PRI_WORD = (p) => (p == null ? 'none' : `P${p}${p === 0 ? ' (top)' : ''}`);
+const dayWord = (D, today) => (D ? relWord(D, today) : 'no date');
+// One change to one part of a task, in a few words ("P0 (top) → P3", "Today → Wed, Dec 2").
+function partWords([part, from, to], today) {
+  const arrow = (a, b) => `${a} → ${b}`;
+  switch (part) {
+    case 'title':
+      return `Renamed from “${from.title}”`;
+    case 'priority':
+      return `Priority ${arrow(PRI_WORD(from.priority), PRI_WORD(to.priority))}`;
+    case 'when':
+      if (from.date === to.date) return from.plan !== to.plan ? `Planned for ${dayWord(to.plan, today)}` : '';
+      return `Day ${arrow(dayWord(from.date, today), dayWord(to.date, today))}`;
+    case 'deadline':
+      return `Due ${arrow(from.deadline ? relWord(from.deadline, today) : 'none', to.deadline ? relWord(to.deadline, today) : 'none')}`;
+    case 'time':
+      return `Time ${arrow(from.time || 'none', to.time || 'none')}`;
+    case 'est':
+      return `Estimate ${arrow(E.fmtEst(from.estMin, from.estMax) || 'none', E.fmtEst(to.estMin, to.estMax) || 'none')}`;
+    case 'done':
+      return to.doneDay && !from.doneDay ? 'Marked done' : !to.doneDay && from.doneDay ? 'Reopened' : '';
+    case 'deleted':
+      return to.deletedAt ? 'Deleted' : 'Restored';
+    case 'repeat':
+      if (!to.repeat && !from.repeat) return '';
+      return !!to.paused !== !!from.paused && E.describeRepeat(to.repeat) === E.describeRepeat(from.repeat) ? (to.paused ? 'Paused' : 'Resumed') : `Repeat ${arrow(from.repeat ? E.describeRepeat(from.repeat) : 'none', to.repeat ? E.describeRepeat(to.repeat) : 'none')}`;
+    case 'notes':
+      return 'Notes changed';
+    case 'area':
+      return `Area ${arrow(from.area || 'none', to.area || 'none')}`;
+    case 'optional':
+      return to.optional ? 'Made optional' : 'No longer optional';
+    default:
+      return '';
+  }
+}
+const KIND_WORDS = { new: 'Added', gone: 'Removed', purged: 'Deleted forever', did: 'Checked off', skip: 'Skipped', part: 'Partly done', undone: 'Unchecked' };
+// Changes worth flagging: a priority going down, a deletion, or something leaving today.
+const isAlarming = (it, today) => it.kind === 'gone' || it.kind === 'purged' || (it.ch || []).some(([p, f, t]) => (p === 'priority' && t.priority > f.priority) || (p === 'deleted' && t.deletedAt) || (p === 'when' && f.date && f.date <= today && (!t.date || t.date > today)));
+// A change can be put back while its parts still hold what the change gave them.
+function canPutBack(j) {
+  return j.items.some((it) => it.kind === 'edit' && it.ch.some(([, , to]) => stillHas(it.id, to)));
+}
+function stillHas(id, to) {
+  const t = store.task(id);
+  return !!t && !t.purged && Object.keys(to).every((f) => JSON.stringify(t[f] ?? null) === JSON.stringify(to[f] ?? null));
+}
+function putBack(jid) {
+  const j = (store.state.meta.journal || []).find((x) => x.id === jid);
+  if (!j) return;
+  store.transact(`Put back: ${j.label}`, (s) => {
+    for (const it of j.items) {
+      if (it.kind !== 'edit') continue;
+      const t = s.tasks.find((x) => x.id === it.id);
+      if (!t || t.purged) continue;
+      for (const [, from, to] of it.ch) if (stillHas(it.id, to)) Object.assign(t, JSON.parse(JSON.stringify(from)));
+      t.updatedAt = Date.now();
+    }
+  });
+  undoToast('Put back', lastStep());
+}
+const WHO = { you: 'You', claude: 'Claude', daywell: 'Daywell' };
+function journalRow(j, today, { onlyId = null } = {}) {
+  const items = (onlyId ? j.items.filter((it) => it.id === onlyId) : j.items)
+    .map((it) => {
+      const words = it.kind === 'edit' ? it.ch.map((c) => partWords(c, today)).filter(Boolean) : [KIND_WORDS[it.kind] || ''];
+      if (!words.length) return '';
+      const t = store.task(it.id);
+      const name = (t && !t.purged && t.title) || it.title || 'a task';
+      return `<li class="${isAlarming(it, today) ? 'alarm' : ''}">${onlyId ? '' : `<b>${esc(name)}</b> `}${words.map((w) => `<span class="jw">${esc(w)}</span>`).join('')}</li>`;
+    })
+    .filter(Boolean);
+  if (!items.length) return '';
+  const who = `${WHO[j.by] || 'You'}${j.dev ? ` on your ${j.dev}` : ''}`;
+  const back = canPutBack(j) ? `<button type="button" class="j-back" data-act="put-back" data-j="${esc(j.id)}">Put back</button>` : '';
+  const label = { 'your day plan': 'Planned the day', 'sorting your day': 'Sorted the day' }[j.label] || j.label;
+  return `<div class="j-row by-${esc(j.by || 'you')}"><div class="j-head"><span class="j-time">${E.fmtClock(new Date(j.at))}</span><span class="j-who">${esc(who)}</span><span class="j-label">${esc(label)}</span>${back}</div><ul class="j-items">${items.join('')}</ul></div>`;
+}
+function journalHtml(today) {
+  const list = [...(store.state.meta.journal || [])].reverse();
+  if (!list.length) return '<p class="muted-note">Every change you, Claude or Daywell make shows up here, with a way to put it back.</p>';
+  const shown = list.slice(0, ui.journalAll ? 400 : 30);
+  let html = '';
+  let day = '';
+  for (const j of shown) {
+    const D = E.keyFromMs(j.at);
+    const row = journalRow(j, today);
+    if (!row) continue;
+    if (D !== day) {
+      day = D;
+      html += `<h4 class="j-day">${esc(E.fmtRelDay(D, today, { long: true }))} <span>${E.fmtShortDate(D)}</span></h4>`;
+    }
+    html += row;
+  }
+  if (list.length > shown.length) html += `<button type="button" class="btn ghost" data-act="journal-all">Show all ${list.length} changes</button>`;
+  return html;
+}
+// The task's own changes, for its details.
+function taskJournalHtml(id, today) {
+  const rows = [...(store.state.meta.journal || [])]
+    .reverse()
+    .filter((j) => j.items.some((it) => it.id === id))
+    .slice(0, 12)
+    .map((j) => `<div class="tj"><span class="j-time">${esc(relWord(E.keyFromMs(j.at), today))}, ${E.fmtClock(new Date(j.at))}</span>${journalRow(j, today, { onlyId: id }).replace(/<span class="j-time">.*?<\/span>/, '')}</div>`)
+    .join('');
+  return rows ? `<details class="t-history"><summary>History</summary>${rows}</details>` : '';
 }
 
 /* ---------- timer, composer ---------- */
@@ -1408,6 +1519,7 @@ ${rep && !doneToday ? '<button type="button" class="chip-btn" data-dr="skip">Ski
 <div class="field"><span class="label">Optional</span><label class="toggle-row"><input type="checkbox" class="switch" data-f="optional" ${t.optional ? 'checked' : ''}>Nice to do, not a must</label></div>
 ${history}${gcal}
 <div class="field"><label for="drNotes">Notes</label><textarea id="drNotes" class="inp dr-notes" data-f="notes" placeholder="Details, links, steps…">${esc(t.notes)}</textarea></div>
+${taskJournalHtml(t.id, store.today)}
 </div>
 <div class="dr-foot"><button type="button" class="btn secondary" data-dr="delete">${I.trash}Delete</button><span class="grow"></span><button type="button" class="btn secondary" data-dr="dup">${I.dup}Duplicate</button></div>`;
   const fit = () => {
@@ -1684,7 +1796,7 @@ function maybeAutoPick() {
   const before = store.undoStack.length;
   store.transact('Put important to-dos on today', (s) => {
     picks = placeImportant(s, { only });
-  });
+  }, { by: 'daywell' });
   announcePlaced(picks, store.undoStack.length > before ? lastStep() : null);
 }
 
@@ -1933,7 +2045,7 @@ function applyCommand(data, ids, text = '') {
       s.meta.sorted[today] = day;
       out.sorted = { id: sid, prompt: text };
     }
-  }, { meta: { input: text, mode: 'ask', ...(sid ? { sortFrom, sortTo: sid } : {}) } });
+  }, { by: 'claude', meta: { input: text, mode: 'ask', ...(sid ? { sortFrom, sortTo: sid } : {}) } });
   if (out.sorted) store.setShared({ sorts: [...(store.settings.sorts || []).filter((x) => !x.temp), { id: out.sorted.id, name: shortSortName(text), prompt: text, temp: true }], sortBy: out.sorted.id });
   if (out.birthdays.length) ensureBirthdays();
   if (store.undoStack.length > before) out.step = lastStep();
@@ -1996,11 +2108,11 @@ async function planDay({ auto = false } = {}) {
       model: store.device.model || AI.DEFAULT_MODEL,
       effort: store.device.effort || AI.DEFAULT_EFFORT,
       system: AI.PLAN_SYSTEM,
-      content: `Snapshot:\n${JSON.stringify(snapshot)}`,
+      content: `${auto ? "This plan runs by itself before the person has looked at their day, so it must not move anything: leave pull, defer and schedule empty, and don't mention moving tasks.\n\n" : ''}Snapshot:\n${JSON.stringify(snapshot)}`,
       schema: AI.PLAN_SCHEMA,
       maxTokens: 10000,
     });
-    applyPlan(r.data, ids, today);
+    applyPlan(r.data, ids, today, { auto });
   } catch (e) {
     ui.planError = e.message;
   } finally {
@@ -2009,8 +2121,11 @@ async function planDay({ auto = false } = {}) {
   }
 }
 
-function applyPlan(data, ids, today) {
+// An automatic plan only orders the day and adds notes: moving tasks to other days is left to a
+// plan you ask for, so nothing leaves today without you seeing it happen.
+function applyPlan(data, ids, today, { auto = false } = {}) {
   const before = store.undoStack.length;
+  if (auto) data = { ...data, pull: [], defer: [], schedule: [] };
   store.transact('your day plan', (s) => {
     // A new plan replaces today's earlier focus marks and notes.
     for (const t of s.tasks) {
@@ -2083,7 +2198,7 @@ function applyPlan(data, ids, today) {
       rank: [...new Set((data.rank || []).map((x) => ids.long(x)).filter(Boolean))],
       added: [],
     };
-  });
+  }, { by: 'claude' });
   if (store.undoStack.length > before) ui.planStep = { day: today, step: lastStep() };
 }
 
@@ -2106,20 +2221,43 @@ function localPlan() {
   if (store.undoStack.length > before) ui.planStep = { day: today, step: lastStep() };
 }
 
-function maybeAutoPlan() {
+function autoPlanDue() {
   const s = store.state;
   const today = store.today;
-  if (!s.shared.autoPlan || !store.device.apiKey) return;
-  if (s.meta.plans[today]) return;
-  if (ui.autoPlanTried === today) return;
+  if (!s.shared.autoPlan || !store.device.apiKey) return false;
+  if (s.meta.plans[today]) return false;
+  if (ui.autoPlanTried === today) return false;
   const now = new Date();
-  if (E.keyFromDate(now) === today && now.getHours() < (s.shared.autoPlanHour ?? 6)) return;
+  if (E.keyFromDate(now) === today && now.getHours() < (s.shared.autoPlanHour ?? 6)) return false;
   const endMin = E.timeToMin(s.shared.dayEnd || '23:00');
   const nowMin = E.minutesInto(now, today);
-  if (endMin > E.timeToMin(s.shared.dayStart || '07:00') && nowMin > endMin - 180) return; // too little day left
-  if (!s.tasks.some((t) => !t.deletedAt && !t.purged)) return;
-  ui.autoPlanTried = today;
+  if (endMin > E.timeToMin(s.shared.dayStart || '07:00') && nowMin > endMin - 180) return false; // too little day left
+  return s.tasks.some((t) => !t.deletedAt && !t.purged);
+}
+function maybeAutoPlan() {
+  if (!autoPlanDue()) return;
+  ui.autoPlanTried = store.today;
   planDay({ auto: true });
+}
+const autoPickDue = () => store.settings.autoPick !== false && store.device.pickedOn !== store.today;
+
+// Changes Daywell makes by itself (the morning pass, the automatic plan) only run on fresh data:
+// right after a sync that worked. A device that was asleep or offline never acts on an old copy.
+async function runAuto() {
+  if (!ui.ready || ui.autoRunning || !(autoPickDue() || autoPlanDue())) return;
+  ui.autoRunning = true;
+  try {
+    if (google.configured && store.device.sync) {
+      // Let a sync that's already running finish, then do a fresh one of our own.
+      for (let i = 0; i < 60 && google.syncing; i++) await new Promise((r) => setTimeout(r, 250));
+      await google.sync();
+      if (!(Date.now() - (store.device.lastSync || 0) < 60000)) return;
+    }
+    maybeAutoPick();
+    maybeAutoPlan();
+  } finally {
+    ui.autoRunning = false;
+  }
 }
 
 /* ================================================================== */
@@ -3288,6 +3426,11 @@ function onClick(e) {
       const t = store.task(id);
       return t && notToday(t);
     }
+    case 'put-back':
+      return putBack(a.dataset.j);
+    case 'journal-all':
+      ui.journalAll = true;
+      return render();
     case 'pull': {
       store.moveTo(id, today, { label: 'Added to today' });
       return undoToast('Added to today', lastStep());
@@ -3687,8 +3830,7 @@ function bindEvents() {
   settings.addEventListener('close', () => {
     saveKeyField();
     render();
-    maybeAutoPick();
-    maybeAutoPlan();
+    runAuto();
   });
   settings.addEventListener('click', (e) => {
     if (e.target === settings) settings.close();
@@ -3714,8 +3856,7 @@ function bindEvents() {
         google.sync();
         google.refreshEvents();
       }
-      maybeAutoPick();
-      maybeAutoPlan();
+      runAuto();
     }
   });
   window.addEventListener('pagehide', () => store.flush());
@@ -3751,6 +3892,7 @@ function boot() {
   };
   // A task you add or make more important goes on today when it matters and fits.
   store.autoPlace = (s, fresh) => placeImportant(s, { only: fresh, top: !!ui.ready });
+  store.deviceName = /iPhone|iPad|Android/i.test(navigator.userAgent) ? 'phone' : 'computer';
   store.subscribe((reason) => {
     if (reason === 'device') {
       renderTop();
@@ -3784,8 +3926,7 @@ function boot() {
       if (ui.day === ui.lastToday) ui.day = null;
     }
     if (!drag.s && !document.hidden) render();
-    maybeAutoPick();
-    maybeAutoPlan();
+    runAuto();
     if (Date.now() - (ui.lastBackupAt || 0) > 5 * 60000) autoBackup();
   }, 60000);
   setInterval(() => {
@@ -3802,8 +3943,7 @@ function boot() {
   // Once the first sync is in (or has taken too long), today can get its important to-dos and plan.
   const ready = () => {
     ui.ready = true;
-    maybeAutoPick();
-    maybeAutoPlan();
+    runAuto();
   };
   if (google.configured) {
     const first = Promise.allSettled([google.sync(), google.refreshEvents(true)]);

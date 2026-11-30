@@ -3586,3 +3586,126 @@ body {
     padding: 5px 4px;
   }
 }
+
+/* ---------- History: what changed ---------- */
+.journal {
+  margin-top: 26px;
+  max-width: 760px;
+}
+.j-day {
+  margin: 18px 0 6px;
+  font-size: 13.5px;
+  font-weight: 640;
+  color: var(--ink-2);
+  display: flex;
+  gap: 8px;
+}
+.j-day span {
+  color: var(--faint);
+  font-weight: 500;
+}
+.j-row {
+  padding: 8px 0 9px;
+  border-top: 1px solid var(--line-2);
+}
+.j-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 13.5px;
+  flex-wrap: wrap;
+}
+.j-time {
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+  min-width: 62px;
+}
+.j-who {
+  font-weight: 640;
+  color: var(--ink-2);
+}
+.j-row.by-claude .j-who,
+.j-row.by-daywell .j-who {
+  color: var(--spruce);
+}
+.j-label {
+  color: var(--muted);
+  flex: 1;
+  min-width: 0;
+}
+.j-back {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--spruce);
+  padding: 3px 9px;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.j-back:hover {
+  background: var(--hover);
+}
+.j-items {
+  list-style: none;
+  margin: 4px 0 0 72px;
+  padding: 0;
+  font-size: 14.5px;
+}
+.j-items li {
+  padding: 2px 0;
+}
+.j-items .jw {
+  color: var(--muted);
+  margin-left: 6px;
+}
+.j-items .jw + .jw::before {
+  content: ', ';
+  margin-left: -6px;
+}
+.j-items li.alarm .jw {
+  color: var(--p1);
+  font-weight: 560;
+}
+.journal > .btn {
+  margin-top: 10px;
+}
+.t-history {
+  margin-top: 6px;
+  font-size: 14px;
+}
+.t-history summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+  padding: 6px 0;
+}
+.t-history .tj {
+  padding: 4px 0;
+  border-top: 1px solid var(--line-2);
+}
+.t-history .j-row {
+  border: 0;
+  padding: 0;
+}
+.t-history .j-items {
+  margin-left: 0;
+}
+.t-history .tj > .j-time {
+  font-size: 12.5px;
+}
+@media (max-width: 860px) {
+  .j-head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 8px;
+  }
+  .j-label {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .j-items {
+    margin-left: 0;
+  }
+  .j-time {
+    min-width: 0;
+  }
+}
